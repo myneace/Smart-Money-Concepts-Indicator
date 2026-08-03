@@ -7,75 +7,30 @@ public partial class SmartMoneyConceptsIndicator
 {
     #region Order block creation
 
-    // Equivalent of the Pine `fnOB()` method.
+    // Creates an order block zone positioned entirely from footprint delta data.
+    // Mirrors Indicator2's hard-require pattern: if the cluster/footprint data for
+    // the origin candle is not available (feed has no order-flow data, or data has
+    // not finished loading yet), the OB is NOT created — there is no OHLC fallback.
     //
-    // originAbsIdx  – absolute bar index (Count-1 style) of the origin candle, used to
-    //                 look up per-price cluster data so the zone can be re-centred on the
-    //                 real demand (positive delta) or supply (negative delta) price level.
-    //                 When cluster data is unavailable the zone falls back to OHLC boundaries.
-    private void CreateOrderBlock(List<OrderBlockZone> list, bool isBullish, double edgePrice, int originOffset, int originAbsIdx)
+    // originAbsIdx  – absolute bar index (SeekOriginHistory.Begin) of the origin candle.
+    // originOffset  – bars-back offset from the current bar (for OHLC candle sizing only).
+    private bool CreateOrderBlock(List<OrderBlockZone> list, bool isBullish, double edgePrice, int originOffset, int originAbsIdx)
     {
-        // --- OHLC-derived boundaries (baseline / fallback) ---
-        double top    = isBullish ? edgePrice : this.High(originOffset);
-        double bottom = isBullish ? this.Low(originOffset) : edgePrice;
-
-        var zone = new OrderBlockZone
-        {
-            IsBullish       = isBullish,
-            Top             = top,
-            Bottom          = bottom,
-            Avg             = (top + bottom) / 2.0,
-            OriginTime      = this.Time(originOffset),
-            Volume          = this.Volume(originOffset),
-            CandleDirection = this.Close(originOffset) > this.Open(originOffset) ? 1 : -1,
-
-            // Refinement properties
-            IsDeltaRefined  = false,
-            OriginAbsIdx    = originAbsIdx,
-            OriginalTop     = top,
-            OriginalBottom  = bottom
-        };
-
-        // Try immediate delta refinement (if footprint is already loaded)
-        RefineOrderBlockWithDelta(zone);
-
-        list.Insert(0, zone);
-
-        // Safety cap so the internal list can't grow without bound over years of history even
-        // when order blocks aren't being displayed (Pine's original has no such cap).
-        while (list.Count > 500)
-            list.RemoveAt(list.Count - 1);
-    }
-
-    #region Helpers — delta peak price refinement
-
-    // Lazily or immediately shifts the order block price range so it is centred around the
-    // peak footprint delta price level, preserving the original height of the block and
-    // aligning the boundaries to the instrument's tick size. Clamps the shifted zone to fit
-    // inside the origin candle's High/Low range.
-    private void RefineOrderBlockWithDelta(OrderBlockZone ob)
-    {
-        if (ob.IsDeltaRefined)
-            return;
-
-        // Dynamically find the bar index by Time instead of relying on volatile absolute index
-        int idx = FindBarIndexByTime(ob.OriginTime);
+        // Resolve the peak delta price first. Without it we have no valid zone.
+        int idx = FindBarIndexByTime(this.Time(originOffset));
         if (idx < 0)
-            return;
+            return false;
 
-        double peakDeltaPrice = GetPeakDeltaPrice(idx, wantPositive: ob.IsBullish);
+        double peakDeltaPrice = GetPeakDeltaPrice(idx, wantPositive: isBullish);
         if (double.IsNaN(peakDeltaPrice))
-            return;
+            return false; // No delta data available — do not create an OHLC-derived fallback block.
 
-        double height = ob.OriginalTop - ob.OriginalBottom;
-        int offset = (this.Count - 1) - idx;
-        if (offset < 0 || offset >= this.Count)
-            return; // Out of bounds safety check
+        // Use the OHLC candle range solely to determine the zone HEIGHT,
+        // then centre that height on the real delta peak price.
+        double candleHigh = this.High(originOffset);
+        double candleLow  = this.Low(originOffset);
+        double height     = candleHigh - candleLow;
 
-        double candleHigh = this.High(offset);
-        double candleLow  = this.Low(offset);
-
-        // Align height to nearest tick size
         double tickSize = this.Symbol?.TickSize ?? 0;
         if (tickSize > 0)
         {
@@ -83,55 +38,141 @@ public partial class SmartMoneyConceptsIndicator
             if (height < tickSize) height = tickSize;
         }
 
-        // Re-centre target
-        double newTop = peakDeltaPrice + height / 2.0;
+        double newTop    = peakDeltaPrice + height / 2.0;
         double newBottom = peakDeltaPrice - height / 2.0;
 
         if (tickSize > 0)
         {
-            newTop = Math.Round(newTop / tickSize) * tickSize;
+            newTop    = Math.Round(newTop    / tickSize) * tickSize;
             newBottom = Math.Round(newBottom / tickSize) * tickSize;
         }
 
-        // If the height exceeds the entire candle range, clamp it to candle wicks
+        // Clamp to the candle's actual wick range.
+        if (newTop - newBottom > candleHigh - candleLow)
+        {
+            newTop    = candleHigh;
+            newBottom = candleLow;
+        }
+        else
+        {
+            if (newTop > candleHigh) { newTop = candleHigh; newBottom = candleHigh - height; }
+            else if (newBottom < candleLow) { newBottom = candleLow; newTop = candleLow + height; }
+
+            if (tickSize > 0)
+            {
+                newTop    = Math.Round(newTop    / tickSize) * tickSize;
+                newBottom = Math.Round(newBottom / tickSize) * tickSize;
+            }
+        }
+
+        var zone = new OrderBlockZone
+        {
+            IsBullish       = isBullish,
+            Top             = newTop,
+            Bottom          = newBottom,
+            Avg             = (newTop + newBottom) / 2.0,
+            OriginTime      = this.Time(originOffset),
+            Volume          = this.Volume(originOffset),
+            CandleDirection = this.Close(originOffset) > this.Open(originOffset) ? 1 : -1,
+
+            // The zone is already delta-positioned. Mark as refined only when the
+            // origin bar is confirmed (offset > 0); keep false for the live bar so
+            // it continues to track delta updates tick-by-tick.
+            IsDeltaRefined  = originOffset > 0,
+            OriginAbsIdx    = originAbsIdx,
+            OriginalTop     = newTop,
+            OriginalBottom  = newBottom
+        };
+
+        list.Insert(0, zone);
+
+        // Safety cap so the list can't grow without bound.
+        while (list.Count > 500)
+            list.RemoveAt(list.Count - 1);
+
+        return true;
+    }
+
+    #region Helpers — live-bar delta re-centring (confirmed bars only, no OHLC fallback)
+
+    // Re-centres the zone on the latest footprint delta peak for the origin bar.
+    // Called only for the live (unconfirmed) bar, where delta continues to change
+    // tick-by-tick until bar close.
+    //
+    // If footprint data is not yet available (returns NaN), the method returns without
+    // touching the zone — the existing delta-derived position is kept as-is, and the
+    // next call (next tick or next VolumeAnalysisData_Loaded repaint) will retry.
+    // There is NO fallback to OHLC boundaries.
+    private void RefineOrderBlockWithDelta(OrderBlockZone ob)
+    {
+        if (ob.IsDeltaRefined)
+            return;
+
+        int idx = FindBarIndexByTime(ob.OriginTime);
+        if (idx < 0)
+            return;
+
+        double peakDeltaPrice = GetPeakDeltaPrice(idx, wantPositive: ob.IsBullish);
+        if (double.IsNaN(peakDeltaPrice))
+            return; // Delta not yet available — keep current position, retry next tick/repaint.
+
+        double height = ob.OriginalTop - ob.OriginalBottom;
+        int offset = (this.Count - 1) - idx;
+        if (offset < 0 || offset >= this.Count)
+            return;
+
+        double candleHigh = this.High(offset);
+        double candleLow  = this.Low(offset);
+
+        double tickSize = this.Symbol?.TickSize ?? 0;
+        if (tickSize > 0)
+        {
+            height = Math.Round(height / tickSize) * tickSize;
+            if (height < tickSize) height = tickSize;
+        }
+
+        double newTop    = peakDeltaPrice + height / 2.0;
+        double newBottom = peakDeltaPrice - height / 2.0;
+
+        if (tickSize > 0)
+        {
+            newTop    = Math.Round(newTop    / tickSize) * tickSize;
+            newBottom = Math.Round(newBottom / tickSize) * tickSize;
+        }
+
         if (newTop - newBottom > (candleHigh - candleLow))
         {
-            ob.Top = candleHigh;
+            ob.Top    = candleHigh;
             ob.Bottom = candleLow;
         }
         else
         {
-            // Shift the block to stay fully within the candle's wicks
             if (newTop > candleHigh)
             {
                 newBottom = candleHigh - height;
-                newTop = candleHigh;
+                newTop    = candleHigh;
             }
             else if (newBottom < candleLow)
             {
-                newTop = candleLow + height;
+                newTop    = candleLow + height;
                 newBottom = candleLow;
             }
 
             if (tickSize > 0)
             {
-                newTop = Math.Round(newTop / tickSize) * tickSize;
+                newTop    = Math.Round(newTop    / tickSize) * tickSize;
                 newBottom = Math.Round(newBottom / tickSize) * tickSize;
             }
 
-            ob.Top = newTop;
+            ob.Top    = newTop;
             ob.Bottom = newBottom;
         }
 
         ob.Avg = (ob.Top + ob.Bottom) / 2.0;
 
-        // Only freeze refinement if the bar is completed (offset > 0).
-        // For the current bar 0, keep ob.IsDeltaRefined = false so it continues to update
-        // dynamically as new ticks arrive until the bar is completed.
+        // Freeze refinement once the bar is confirmed (offset > 0).
         if (offset > 0)
-        {
             ob.IsDeltaRefined = true;
-        }
     }
 
     #endregion
@@ -194,30 +235,45 @@ public partial class SmartMoneyConceptsIndicator
     private void RemoveSelfOverlapsOb(List<OrderBlockZone> list, bool keepRecent)
     {
         if (list.Count <= 1) return;
+        // Bug fix: was hardcoded to always compare against list[0] (newest),
+        // so old overlapping blocks were never removed. Full O(n²) sweep now.
         for (int i = list.Count - 1; i >= 1; i--)
         {
             if (i >= list.Count) continue;
-            var stuff = list[i];
-            var current = list[0];
-            if (RangesOverlap(stuff.Top, stuff.Bottom, current.Top, current.Bottom))
+            for (int j = i - 1; j >= 0; j--)
             {
-                int v = keepRecent ? i : 0;
-                if (v < list.Count) list.RemoveAt(v);
+                if (j >= list.Count || i >= list.Count) break;
+                if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                {
+                    // keepRecent: index 0 is newest, so remove the older one (higher index)
+                    int v = keepRecent ? i : j;
+                    list.RemoveAt(v);
+                    break; // restart outer iteration after removal
+                }
             }
         }
     }
 
     private void RemoveCrossOverlapsOb(List<OrderBlockZone> victim, List<OrderBlockZone> other, bool keepRecent)
     {
+        // Bug fix: was hardcoded to only check against other[0] (newest of the other type),
+        // so old cross-type overlapping blocks were never pruned. Full cross-sweep now.
         for (int i = victim.Count - 1; i >= 0; i--)
         {
-            if (other.Count == 0 || i >= victim.Count) continue;
+            if (i >= victim.Count || other.Count == 0) continue;
             var stuff = victim[i];
-            var current = other[0];
-            if (RangesOverlap(stuff.Top, stuff.Bottom, current.Top, current.Bottom))
+            for (int j = other.Count - 1; j >= 0; j--)
             {
-                int v = keepRecent ? 0 : i;
-                if (v < victim.Count) victim.RemoveAt(v);
+                if (j >= other.Count) break;
+                if (RangesOverlap(stuff.Top, stuff.Bottom, other[j].Top, other[j].Bottom))
+                {
+                    // keepRecent removes the victim entry (older side loses)
+                    if (keepRecent)
+                        victim.RemoveAt(i);
+                    else
+                        other.RemoveAt(j);
+                    break;
+                }
             }
         }
     }

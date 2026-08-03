@@ -33,6 +33,8 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     // --- bar-rollover detection (drives the once-per-bar gated logic: pivots, FVG creation) ---
     private DateTime _lastProcessedBarTime = DateTime.MinValue;
     private bool _isNewBar;
+    // Set each OnUpdate call so ProcessMarketStructure can gate OB creation to confirmed bars only.
+    private bool _barConfirmedForStructure;
 
     // --- ATR(200) kept as a per-bar series so it can be looked up at arbitrary past offsets ---
     private readonly List<double> _atrSeries = new();
@@ -103,6 +105,9 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         if (_isNewBar)
             UpdatePivots();
 
+        // Propagate bar-confirmation state for the market structure engine.
+        _barConfirmedForStructure = args.Reason != UpdateReason.NewTick;
+
         ProcessMarketStructure();
         ApplyCandleColor();
 
@@ -113,9 +118,11 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
             MitigateOrderBlocks(_bearishObs);
             if (ObHideOverlap)
                 HideOverlappingOrderBlocks();
+            // Bug fix: only advance activity shading once per closed bar,
+            // not on every tick — prevents supply/demand counts from inflating.
+            UpdateOrderBlockActivity(_bullishObs);
+            UpdateOrderBlockActivity(_bearishObs);
         }
-        UpdateOrderBlockActivity(_bullishObs);
-        UpdateOrderBlockActivity(_bearishObs);
 
         if (ShowFvg)
         {
@@ -145,13 +152,17 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         int obShown = Math.Max(0, OrderBlocksCount);
         for (int i = 0; i < Math.Min(obShown, _bullishObs.Count); i++) 
         { 
-            RefineOrderBlockWithDelta(_bullishObs[i]);
+            // Bug fix: only re-run delta refinement for blocks that haven't been
+            // confirmed yet (live bar). Confirmed blocks have stable boundaries.
+            if (!_bullishObs[i].IsDeltaRefined)
+                RefineOrderBlockWithDelta(_bullishObs[i]);
             Consider(_bullishObs[i].Top); 
             Consider(_bullishObs[i].Bottom); 
         }
         for (int i = 0; i < Math.Min(obShown, _bearishObs.Count); i++) 
         { 
-            RefineOrderBlockWithDelta(_bearishObs[i]);
+            if (!_bearishObs[i].IsDeltaRefined)
+                RefineOrderBlockWithDelta(_bearishObs[i]);
             Consider(_bearishObs[i].Top); 
             Consider(_bearishObs[i].Bottom); 
         }

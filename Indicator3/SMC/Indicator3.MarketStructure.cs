@@ -55,6 +55,12 @@ public partial class SmartMoneyConceptsIndicator
         Color upCss = BullishStructureColor;
         Color dnCss = BearishStructureColor;
 
+        // Bug fix: stage transitions and OB creation must only happen on a confirmed
+        // (closed) bar. Tick updates may cause mid-bar close fluctuations that would
+        // otherwise produce duplicate order blocks from a single price bar.
+        // _barConfirmedForStructure is set in OnUpdate before this call.
+        bool barConfirmed = _barConfirmedForStructure;
+
         // --- order block edge candidates, computed up front every bar (mirrors the top of structure()) ---
         int idbull = FindExtremeOffset(useMax: false, useOb: true); // lowest low since structure origin
         int idbear = FindExtremeOffset(useMax: true, useOb: true);  // highest high since structure origin
@@ -132,7 +138,8 @@ public partial class SmartMoneyConceptsIndicator
                 if (draw)
                     MarkSweptAndStartNew(_bullSegments, this.Time(0), this.High(0), upCss, "CHoCH");
             }
-            else if (this.Close(0) <= _chochLevel)
+            // Bug fix: only create OB + advance stage on a confirmed bar, not on mid-tick closes.
+            else if (barConfirmed && this.Close(0) <= _chochLevel)
             {
                 CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull);
                 _lastEventType = "choch";
@@ -150,7 +157,7 @@ public partial class SmartMoneyConceptsIndicator
                     _bearSegments[0].Style = DashStyle.Solid;
                 }
             }
-            else if (this.Close(0) >= _bosLevel)
+            else if (barConfirmed && this.Close(0) >= _bosLevel)
             {
                 CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear);
                 _lastEventType = "choch";
@@ -170,7 +177,8 @@ public partial class SmartMoneyConceptsIndicator
         }
 
         // --- stage 2: established trend, tracking BOS (continuation) / CHoCH (reversal) ---
-        if (_structureStage == 2)
+        // Bug fix: only run the trend engine on a confirmed bar to prevent duplicate OBs.
+        if (_structureStage == 2 && barConfirmed)
         {
             if (_trend == -1)
                 ProcessBearishTrend(draw, upCss, dnCss, idbull, idbear, topP, btmP, crossUp);
