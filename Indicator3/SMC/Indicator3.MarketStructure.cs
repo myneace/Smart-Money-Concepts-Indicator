@@ -88,44 +88,103 @@ public partial class SmartMoneyConceptsIndicator
             topP = this.High(idbull);
         }
 
-        // --- swing extreme tracking (feeds crossUp/crossDn) ---
-        if (double.IsNaN(_swingUp)) _swingUp = this.High(0);
-        if (double.IsNaN(_swingDn)) _swingDn = this.Low(0);
+        // --- swing extreme tracking (feeds crossUp / crossDn) ---
+        // When UsePsarZigZag is enabled the cross signals come from confirmed PSAR ZigZag
+        // pivot flips rather than the raw bar-extreme tracker.  This produces fewer, higher-
+        // quality structural breaks anchored at PSAR-confirmed turning points.
+        //
+        // Mapping:
+        //   A newly confirmed ZigZag LOW  (SAR flipped bullish) → crossUp  signal
+        //     (price was falling, SAR caught the low, signals potential upswing start)
+        //   A newly confirmed ZigZag HIGH (SAR flipped bearish) → crossDn signal
+        //     (price was rising, SAR caught the high, signals potential downswing start)
+        bool crossUp, crossDn;
 
-        bool crossUp = false, crossDn = false;
-        if (this.High(0) > _swingUp)
+        if (UsePsarZigZag)
         {
-            _swingUp = this.High(0);
-            _swingDn = this.Low(0);
-            crossUp = true;
+            // Use the one-tick signal from UpdatePsarZigZag().
+            // _zzNewPivotThisTick is true only on the exact tick a SAR flip occurs.
+            crossUp = _zzNewPivotThisTick && !_zzNewPivotIsHigh;  // confirmed LOW  → up
+            crossDn = _zzNewPivotThisTick &&  _zzNewPivotIsHigh;  // confirmed HIGH → down
+
+            // Keep the legacy _swingUp/_swingDn fields in sync with the ZigZag extremes
+            // so any code that might reference them stays coherent.
+            if (!double.IsNaN(_zzLastConfirmedHighPrice)) _swingUp = _zzLastConfirmedHighPrice;
+            if (!double.IsNaN(_zzLastConfirmedLowPrice))  _swingDn = _zzLastConfirmedLowPrice;
         }
-        if (this.Low(0) < _swingDn)
+        else
         {
-            _swingUp = this.High(0);
-            _swingDn = this.Low(0);
-            crossDn = true;
+            // Original raw bar-extreme crossover (fallback / legacy mode).
+            if (double.IsNaN(_swingUp)) _swingUp = this.High(0);
+            if (double.IsNaN(_swingDn)) _swingDn = this.Low(0);
+
+            crossUp = false;
+            crossDn = false;
+            if (this.High(0) > _swingUp)
+            {
+                _swingUp = this.High(0);
+                _swingDn = this.Low(0);
+                crossUp = true;
+            }
+            if (this.Low(0) < _swingDn)
+            {
+                _swingUp = this.High(0);
+                _swingDn = this.Low(0);
+                crossDn = true;
+            }
         }
 
         // --- stage 0: first-ever initialization ---
         if (_structureStage == 0)
         {
             _structureLocIdx = this.Count - 1;
-            _tempExtremeIdx = this.Count - 1;
-            _bosLevel = this.High(0);
-            _chochLevel = this.Low(0);
-            _trend = 0;
+            _tempExtremeIdx  = this.Count - 1;
+
+            // Seed the initial BOS/CHoCH levels.
+            // With PSAR ZigZag: prefer the first confirmed high/low if already available
+            // (they may already be set by the time stage-0 runs on bar > 2).  Fall back
+            // to the current bar's raw high/low, same as the original.
+            double initBos   = (UsePsarZigZag && !double.IsNaN(_zzLastConfirmedHighPrice))
+                                   ? _zzLastConfirmedHighPrice : this.High(0);
+            double initChoch = (UsePsarZigZag && !double.IsNaN(_zzLastConfirmedLowPrice))
+                                   ? _zzLastConfirmedLowPrice  : this.Low(0);
+
+            _bosLevel   = initBos;
+            _chochLevel = initChoch;
+            _trend      = 0;
             _structureStage = 1;
 
             if (draw)
             {
-                AddNewSegment(_bullSegments, this.Time(0), this.Time(0), this.High(0), "CHoCH", upCss, DashStyle.Dash);
-                AddNewSegment(_bearSegments, this.Time(0), this.Time(0), this.Low(0), "CHoCH", dnCss, DashStyle.Dash);
+                AddNewSegment(_bullSegments, this.Time(0), this.Time(0), initBos,   "CHoCH", upCss, DashStyle.Dash);
+                AddNewSegment(_bearSegments, this.Time(0), this.Time(0), initChoch, "CHoCH", dnCss, DashStyle.Dash);
             }
         }
 
         // --- stage 1: waiting for the first break to establish an initial trend ---
         if (_structureStage == 1)
         {
+            // Update the initial levels when a new PSAR pivot arrives (stage-1 only).
+            // This keeps the seeded BOS/CHoCH levels fresh while price is still
+            // discovering the first trend direction.
+            if (UsePsarZigZag && _zzNewPivotThisTick)
+            {
+                if (!_zzNewPivotIsHigh && !double.IsNaN(_zzLastConfirmedLowPrice))
+                {
+                    // New confirmed low → update the CHoCH (support) seed.
+                    _chochLevel = _zzLastConfirmedLowPrice;
+                    if (draw && _bearSegments.Count > 0)
+                        _bearSegments[0].Y = _chochLevel;
+                }
+                else if (_zzNewPivotIsHigh && !double.IsNaN(_zzLastConfirmedHighPrice))
+                {
+                    // New confirmed high → update the BOS (resistance) seed.
+                    _bosLevel = _zzLastConfirmedHighPrice;
+                    if (draw && _bullSegments.Count > 0)
+                        _bullSegments[0].Y = _bosLevel;
+                }
+            }
+
             if (ShowSweeps && this.Low(0) <= _chochLevel && this.Close(0) >= _chochLevel)
             {
                 _chochLevel = this.Low(0);
@@ -196,7 +255,31 @@ public partial class SmartMoneyConceptsIndicator
             _tempExtremeIdx = this.Count - 1;
         }
 
-        if ((this.Count - 1) % SwingLength == 0)
+        // Adjusted Points: prefer ZigZag-confirmed pivot high as the CHoCH anchor when
+        // UsePsarZigZag is active; fall back to the traditional SwingLength-period pivot.
+        if (UsePsarZigZag)
+        {
+            // A newly confirmed ZigZag HIGH while in a bearish trend can tighten the
+            // CHoCH level to a fresher, PSAR-confirmed resistance point.
+            if (_zzNewPivotThisTick && _zzNewPivotIsHigh
+                && !double.IsNaN(_zzLastConfirmedHighPrice)
+                && !double.IsNaN(_bosLevel)
+                && _zzLastConfirmedHighPrice < _chochLevel)
+            {
+                _chochLevel = _zzLastConfirmedHighPrice;
+                _structureLocIdx = _zzLastConfirmedHighAbsIdx >= 0
+                    ? _zzLastConfirmedHighAbsIdx : _structureLocIdx;
+                _tempExtremeIdx  = _structureLocIdx;
+
+                if (draw && _bullSegments.Count > 0)
+                {
+                    _bullSegments[0].X1 = _zzLastConfirmedHighTime;
+                    _bullSegments[0].X2 = this.Time(0);
+                    _bullSegments[0].Y  = _zzLastConfirmedHighPrice;
+                }
+            }
+        }
+        else if ((this.Count - 1) % SwingLength == 0)
         {
             if (!double.IsNaN(_bosLevel) && StructureAlgorithm == SmcStructureAlgorithm.AdjustedPoints && _pivotHighPrice.HasValue)
             {
@@ -218,14 +301,31 @@ public partial class SmartMoneyConceptsIndicator
 
         if (double.IsNaN(_bosLevel))
         {
-            if (crossUp && this.Close(0) > this.Open(0) && this.Close(1) > this.Open(1))
+            // crossUp == true when a ZigZag LOW is confirmed (PSAR mode) or when
+            // a new raw-bar high extreme is printed (legacy mode).
+            // In PSAR mode we also require the low to be confirmed (the crossUp signal
+            // IS the pivot confirmation — no additional candle-color filter needed
+            // because PSAR already smooths out single-candle noise).
+            bool bosSignal = UsePsarZigZag
+                ? crossUp   // pure PSAR flip confirmation
+                : (crossUp && this.Close(0) > this.Open(0) && this.Close(1) > this.Open(1));
+
+            if (bosSignal)
             {
-                _bosLevel = _mainExtreme;
-                _structureLocIdx = _tempExtremeIdx;
+                // Anchor BOS at the PSAR-confirmed low (ZigZag mode) or raw extreme (legacy).
+                _bosLevel = UsePsarZigZag && !double.IsNaN(_zzLastConfirmedLowPrice)
+                    ? _zzLastConfirmedLowPrice
+                    : _mainExtreme;
+
+                if (UsePsarZigZag && _zzLastConfirmedLowAbsIdx >= 0)
+                    _structureLocIdx = _zzLastConfirmedLowAbsIdx;
+                else
+                    _structureLocIdx = _tempExtremeIdx;
 
                 if (draw)
                 {
                     int off = (this.Count - 1) - _structureLocIdx;
+                    if (off < 0) off = 0;
                     AddNewSegment(_bearSegments, this.Time(off), this.Time(0), this.Low(off), "BOS", dnCss, DashStyle.Dash);
                 }
             }
@@ -322,20 +422,58 @@ public partial class SmartMoneyConceptsIndicator
 
         if (double.IsNaN(_bosLevel))
         {
-            if (crossDn && this.Close(0) < this.Open(0) && this.Close(1) < this.Open(1))
+            // crossDn == true when a ZigZag HIGH is confirmed (PSAR mode) or when
+            // a new raw-bar low extreme is printed (legacy mode).
+            bool bosSignal = UsePsarZigZag
+                ? crossDn   // pure PSAR flip confirmation
+                : (crossDn && this.Close(0) < this.Open(0) && this.Close(1) < this.Open(1));
+
+            if (bosSignal)
             {
-                _bosLevel = _mainExtreme;
-                _structureLocIdx = _tempExtremeIdx;
+                // Anchor BOS at the PSAR-confirmed high (ZigZag mode) or raw extreme (legacy).
+                _bosLevel = UsePsarZigZag && !double.IsNaN(_zzLastConfirmedHighPrice)
+                    ? _zzLastConfirmedHighPrice
+                    : _mainExtreme;
+
+                if (UsePsarZigZag && _zzLastConfirmedHighAbsIdx >= 0)
+                    _structureLocIdx = _zzLastConfirmedHighAbsIdx;
+                else
+                    _structureLocIdx = _tempExtremeIdx;
 
                 if (draw)
                 {
                     int off = (this.Count - 1) - _structureLocIdx;
+                    if (off < 0) off = 0;
                     AddNewSegment(_bullSegments, this.Time(off), this.Time(0), this.High(off), "BOS", upCss, DashStyle.Dash);
                 }
             }
         }
 
-        if ((this.Count - 1) % SwingLength == 0)
+        // Adjusted Points: prefer ZigZag-confirmed pivot low as the CHoCH anchor when
+        // UsePsarZigZag is active; fall back to the traditional SwingLength-period pivot.
+        if (UsePsarZigZag)
+        {
+            // A newly confirmed ZigZag LOW while in a bullish trend can tighten the
+            // CHoCH level to a fresher, PSAR-confirmed support point.
+            if (_zzNewPivotThisTick && !_zzNewPivotIsHigh
+                && !double.IsNaN(_zzLastConfirmedLowPrice)
+                && !double.IsNaN(_bosLevel)
+                && _zzLastConfirmedLowPrice > _chochLevel)
+            {
+                _chochLevel = _zzLastConfirmedLowPrice;
+                _structureLocIdx = _zzLastConfirmedLowAbsIdx >= 0
+                    ? _zzLastConfirmedLowAbsIdx : _structureLocIdx;
+                _tempExtremeIdx  = _structureLocIdx;
+
+                if (draw && _bearSegments.Count > 0)
+                {
+                    _bearSegments[0].X1 = _zzLastConfirmedLowTime;
+                    _bearSegments[0].X2 = this.Time(0);
+                    _bearSegments[0].Y  = _zzLastConfirmedLowPrice;
+                }
+            }
+        }
+        else if ((this.Count - 1) % SwingLength == 0)
         {
             if (!double.IsNaN(_bosLevel) && StructureAlgorithm == SmcStructureAlgorithm.AdjustedPoints && _pivotLowPrice.HasValue)
             {

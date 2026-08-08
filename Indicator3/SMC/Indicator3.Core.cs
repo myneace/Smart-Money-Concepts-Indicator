@@ -93,6 +93,8 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _bearishFvgs.Clear();
         _bullSegments.Clear();
         _bearSegments.Clear();
+        // Reset the embedded PSAR ZigZag swing-pivot engine.
+        ResetPsarZigZag();
     }
 
     protected override void OnUpdate(UpdateArgs args)
@@ -107,6 +109,11 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
 
         // Propagate bar-confirmation state for the market structure engine.
         _barConfirmedForStructure = args.Reason != UpdateReason.NewTick;
+
+        // Run PSAR ZigZag pivot engine before market structure so its signals
+        // are available to ProcessMarketStructure() on the same tick.
+        if (UsePsarZigZag)
+            UpdatePsarZigZag();
 
         ProcessMarketStructure();
         ApplyCandleColor();

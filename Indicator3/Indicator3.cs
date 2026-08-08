@@ -28,6 +28,25 @@ using TradingPlatform.BusinessLayer;
 
 public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisIndicator
 {
+    #region Input parameters — PSAR ZigZag (swing pivot engine)
+
+    [InputParameter("MS - Use PSAR ZigZag Pivots", 9)]
+    public bool UsePsarZigZag = true;
+
+    [InputParameter("MS - PSAR ZigZag: SAR Start", 91, 0.001, 1, 0.001, 3)]
+    public double ZzSarStart = 0.02;
+
+    [InputParameter("MS - PSAR ZigZag: SAR Increment", 92, 0.001, 1, 0.001, 3)]
+    public double ZzSarIncrement = 0.02;
+
+    [InputParameter("MS - PSAR ZigZag: SAR Maximum", 93, 0.001, 5, 0.001, 3)]
+    public double ZzSarMaximum = 0.2;
+
+    [InputParameter("MS - PSAR ZigZag: Draw Pivots", 94)]
+    public bool ZzDrawPivots = false;
+
+    #endregion
+
     #region Input parameters — Market Structure
 
     [InputParameter("MS - Show Swing Structure (BOS / CHoCH)", 10)]
@@ -56,10 +75,10 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     public int MaxStructureLines = 100;
 
     [InputParameter("MS - Bullish Color", 17)]
-    public Color BullishStructureColor = Color.FromArgb(255, 8, 153, 129);
+    public Color BullishStructureColor = Color.FromArgb(255, 0, 245, 245);
 
     [InputParameter("MS - Bearish Color", 18)]
-    public Color BearishStructureColor = Color.FromArgb(255, 242, 54, 69);
+    public Color BearishStructureColor = Color.FromArgb(255, 245, 0, 245);
 
     #endregion
 
@@ -112,16 +131,16 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     public bool ShowObMetrics = true;
 
     [InputParameter("OB - Bullish Color", 111)]
-    public Color BullishObColor = Color.FromArgb(26, 8, 153, 129);
+    public Color BullishObColor = Color.FromArgb(26, 0, 245, 245);
 
     [InputParameter("OB - Bearish Color", 112)]
-    public Color BearishObColor = Color.FromArgb(26, 242, 54, 69);
+    public Color BearishObColor = Color.FromArgb(26, 245, 0, 245);
 
     [InputParameter("OB - Bullish Activity Color", 113)]
-    public Color ObActivityBullColor = Color.FromArgb(128, 8, 153, 129);
+    public Color ObActivityBullColor = Color.FromArgb(128, 0, 245, 245);
 
     [InputParameter("OB - Bearish Activity Color", 114)]
-    public Color ObActivityBearColor = Color.FromArgb(128, 242, 54, 69);
+    public Color ObActivityBearColor = Color.FromArgb(128, 245, 0, 245);
 
     #endregion
 
@@ -161,10 +180,10 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     public bool ExtendFvg = false;
 
     [InputParameter("FVG - Bullish Color", 208)]
-    public Color BullishFvgColor = Color.FromArgb(51, 8, 153, 129);
+    public Color BullishFvgColor = Color.FromArgb(51, 0, 245, 245);
 
     [InputParameter("FVG - Bearish Color", 209)]
-    public Color BearishFvgColor = Color.FromArgb(51, 242, 54, 69);
+    public Color BearishFvgColor = Color.FromArgb(51, 245, 0, 245);
 
     #endregion
 }
