@@ -1,3 +1,5 @@
 .vs
 Indicator3/obj
 Indicator3/bin/*
+Indicator3.Tests/obj
+Indicator3.Tests/bin/*

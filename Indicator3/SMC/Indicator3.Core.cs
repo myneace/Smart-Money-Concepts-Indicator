@@ -33,8 +33,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     // --- bar-rollover detection (drives the once-per-bar gated logic: pivots, FVG creation) ---
     private DateTime _lastProcessedBarTime = DateTime.MinValue;
     private bool _isNewBar;
-    // Set each OnUpdate call so ProcessMarketStructure can gate OB creation to confirmed bars only.
-    private bool _barConfirmedForStructure;
 
     // --- ATR(200) kept as a per-bar series so it can be looked up at arbitrary past offsets ---
     private readonly List<double> _atrSeries = new();
@@ -48,23 +46,184 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     private readonly List<StructureSegment> _bullSegments = new();
     private readonly List<StructureSegment> _bearSegments = new();
 
+    // --- soft VWAP warning state ---
+    private double _softVwapWarningLevel = double.NaN;
+    private DateTime _softVwapWarningTime = DateTime.MinValue;
+
     // min/max contribution for autoscaling (fed by OnTryGetMinMax)
     private double _drawnMin = double.NaN;
     private double _drawnMax = double.NaN;
+
+    // ── Master Rollback support (multi-tick real-time compatibility) ──────────
+    private int _lastBarCount = -1;
+    private SmcState _committedState;
+    private readonly List<OrderBlockZone> _committedBullishObs = new();
+    private readonly List<OrderBlockZone> _committedBearishObs = new();
+    private readonly List<FairValueGapZone> _committedBullishFvgs = new();
+    private readonly List<FairValueGapZone> _committedBearishFvgs = new();
+    private readonly List<StructureSegment> _committedBullSegments = new();
+    private readonly List<StructureSegment> _committedBearSegments = new();
+    private readonly List<PsarPivot> _committedPsarPivots = new();
+    private int _committedAtrCount;
+
+    private struct SmcState
+    {
+        public double SwingUp;
+        public double SwingDn;
+        public int StructureStage;
+        public int Trend;
+        public double BosLevel;
+        public double ChochLevel;
+        public int StructureLocIdx;
+        public double MainExtreme;
+        public int TempExtremeIdx;
+        public string? LastEventType;
+
+        public double? PivotHighPrice;
+        public DateTime PivotHighTime;
+        public int PivotHighAbsIdx;
+        public double? PivotLowPrice;
+        public DateTime PivotLowTime;
+        public int PivotLowAbsIdx;
+
+        public double SoftVwapWarningLevel;
+        public DateTime SoftVwapWarningTime;
+
+        public DateTime LastProcessedBarTime;
+        public double DrawnMin;
+        public double DrawnMax;
+
+        public PsarZigZagState ZzState;
+    }
+
+    private void SaveState(ref SmcState s)
+    {
+        s.SwingUp = _swingUp;
+        s.SwingDn = _swingDn;
+        s.StructureStage = _structureStage;
+        s.Trend = _trend;
+        s.BosLevel = _bosLevel;
+        s.ChochLevel = _chochLevel;
+        s.StructureLocIdx = _structureLocIdx;
+        s.MainExtreme = _mainExtreme;
+        s.TempExtremeIdx = _tempExtremeIdx;
+        s.LastEventType = _lastEventType;
+
+        s.PivotHighPrice = _pivotHighPrice;
+        s.PivotHighTime = _pivotHighTime;
+        s.PivotHighAbsIdx = _pivotHighAbsIdx;
+        s.PivotLowPrice = _pivotLowPrice;
+        s.PivotLowTime = _pivotLowTime;
+        s.PivotLowAbsIdx = _pivotLowAbsIdx;
+
+        s.SoftVwapWarningLevel = _softVwapWarningLevel;
+        s.SoftVwapWarningTime = _softVwapWarningTime;
+
+        s.LastProcessedBarTime = _lastProcessedBarTime;
+        s.DrawnMin = _drawnMin;
+        s.DrawnMax = _drawnMax;
+
+        SavePsarZigZagState(ref s.ZzState);
+    }
+
+    private void LoadState(ref SmcState s)
+    {
+        _swingUp = s.SwingUp;
+        _swingDn = s.SwingDn;
+        _structureStage = s.StructureStage;
+        _trend = s.Trend;
+        _bosLevel = s.BosLevel;
+        _chochLevel = s.ChochLevel;
+        _structureLocIdx = s.StructureLocIdx;
+        _mainExtreme = s.MainExtreme;
+        _tempExtremeIdx = s.TempExtremeIdx;
+        _lastEventType = s.LastEventType;
+
+        _pivotHighPrice = s.PivotHighPrice;
+        _pivotHighTime = s.PivotHighTime;
+        _pivotHighAbsIdx = s.PivotHighAbsIdx;
+        _pivotLowPrice = s.PivotLowPrice;
+        _pivotLowTime = s.PivotLowTime;
+        _pivotLowAbsIdx = s.PivotLowAbsIdx;
+
+        _softVwapWarningLevel = s.SoftVwapWarningLevel;
+        _softVwapWarningTime = s.SoftVwapWarningTime;
+
+        _lastProcessedBarTime = s.LastProcessedBarTime;
+        _drawnMin = s.DrawnMin;
+        _drawnMax = s.DrawnMax;
+
+        LoadPsarZigZagState(ref s.ZzState);
+    }
+
+    private void CommitCollections()
+    {
+        _committedBullishObs.Clear();
+        foreach (var ob in _bullishObs) _committedBullishObs.Add(ob.Clone());
+
+        _committedBearishObs.Clear();
+        foreach (var ob in _bearishObs) _committedBearishObs.Add(ob.Clone());
+
+        _committedBullishFvgs.Clear();
+        foreach (var fvg in _bullishFvgs) _committedBullishFvgs.Add(fvg.Clone());
+
+        _committedBearishFvgs.Clear();
+        foreach (var fvg in _bearishFvgs) _committedBearishFvgs.Add(fvg.Clone());
+
+        _committedBullSegments.Clear();
+        foreach (var seg in _bullSegments) _committedBullSegments.Add(seg.Clone());
+
+        _committedBearSegments.Clear();
+        foreach (var seg in _bearSegments) _committedBearSegments.Add(seg.Clone());
+
+        _committedPsarPivots.Clear();
+        _committedPsarPivots.AddRange(_zzConfirmedPivots);
+
+        _committedAtrCount = _atrSeries.Count;
+    }
+
+    private void RollbackCollections()
+    {
+        _bullishObs.Clear();
+        foreach (var ob in _committedBullishObs) _bullishObs.Add(ob.Clone());
+
+        _bearishObs.Clear();
+        foreach (var ob in _committedBearishObs) _bearishObs.Add(ob.Clone());
+
+        _bullishFvgs.Clear();
+        foreach (var fvg in _committedBullishFvgs) _bullishFvgs.Add(fvg.Clone());
+
+        _bearishFvgs.Clear();
+        foreach (var fvg in _committedBearishFvgs) _bearishFvgs.Add(fvg.Clone());
+
+        _bullSegments.Clear();
+        foreach (var seg in _committedBullSegments) _bullSegments.Add(seg.Clone());
+
+        _bearSegments.Clear();
+        foreach (var seg in _committedBearSegments) _bearSegments.Add(seg.Clone());
+
+        _zzConfirmedPivots.Clear();
+        _zzConfirmedPivots.AddRange(_committedPsarPivots);
+
+        while (_atrSeries.Count > _committedAtrCount)
+            _atrSeries.RemoveAt(_atrSeries.Count - 1);
+    }
 
     #endregion
 
     // ── IVolumeAnalysisIndicator ──────────────────────────────────────────────
     // Tells Quantower to load per-price (footprint / cluster) buy/sell volume for
-    // every bar.  Without this flag, PriceLevels stays empty and delta lookup
-    // silently falls back to the existing OHLC-derived boundaries.
+    // every bar.
     public bool IsRequirePriceLevelsCalculation => true;
 
-    // Called by Quantower once the footprint data finishes loading.  Force a
-    // repaint so blocks immediately re-centre themselves on the real delta peaks.
+    // Called by Quantower once the footprint data finishes loading.
+    // Rebuild all profiles and retroactively enrich historical zones.
     public void VolumeAnalysisData_Loaded()
     {
-        this.Refresh();
+        RebuildProfiles();
+        RefreshZonesWithFootprintData();
+        CommitCollections();    // persist enriched bounds so the next rollback doesn't revert to candle-bounds clones
+        RecomputeDrawnMinMax();
     }
 
     public SmartMoneyConceptsIndicator()
@@ -85,6 +244,8 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _chochLevel = double.NaN;
         _pivotHighPrice = null;
         _pivotLowPrice = null;
+        _softVwapWarningLevel = double.NaN;
+        _softVwapWarningTime = DateTime.MinValue;
         _lastProcessedBarTime = DateTime.MinValue;
         _atrSeries.Clear();
         _bullishObs.Clear();
@@ -93,43 +254,70 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _bearishFvgs.Clear();
         _bullSegments.Clear();
         _bearSegments.Clear();
+        _swingProfiles.Clear();
+        _developingProfile = null;
+        _swingProfileCache.Clear();
+
+        // Rollback state reset
+        _lastBarCount = -1;
+        _committedState = default;
+        _committedBullishObs.Clear();
+        _committedBearishObs.Clear();
+        _committedBullishFvgs.Clear();
+        _committedBearishFvgs.Clear();
+        _committedBullSegments.Clear();
+        _committedBearSegments.Clear();
+        _committedPsarPivots.Clear();
+        _committedAtrCount = 0;
+
         // Reset the embedded PSAR ZigZag swing-pivot engine.
         ResetPsarZigZag();
     }
 
     protected override void OnUpdate(UpdateArgs args)
     {
-        if (this.Count < 1)
+        if (this.Count < 2)
             return;
 
-        DetectNewBar();
+        // ── Master Rollback / Commit for multi-tick real-time bar updates ──────
+        if (this.Count > _lastBarCount)
+        {
+            SaveState(ref _committedState);
+            CommitCollections();
+            _lastBarCount = this.Count;
+            _isNewBar = true;
+        }
+        else
+        {
+            LoadState(ref _committedState);
+            RollbackCollections();
+            _isNewBar = false;
+        }
+
         UpdateAtrSeries();
+
         if (_isNewBar)
             UpdatePivots();
-
-        // Propagate bar-confirmation state for the market structure engine.
-        _barConfirmedForStructure = args.Reason != UpdateReason.NewTick;
 
         // Run PSAR ZigZag pivot engine before market structure so its signals
         // are available to ProcessMarketStructure() on the same tick.
         if (UsePsarZigZag)
+        {
             UpdatePsarZigZag();
+            if (_zzNewPivotThisTick)
+                RebuildProfiles();
+        }
 
         ProcessMarketStructure();
         ApplyCandleColor();
 
-        bool barConfirmed = args.Reason != UpdateReason.NewTick;
-        if (barConfirmed)
-        {
-            MitigateOrderBlocks(_bullishObs);
-            MitigateOrderBlocks(_bearishObs);
-            if (ObHideOverlap)
-                HideOverlappingOrderBlocks();
-            // Bug fix: only advance activity shading once per closed bar,
-            // not on every tick — prevents supply/demand counts from inflating.
-            UpdateOrderBlockActivity(_bullishObs);
-            UpdateOrderBlockActivity(_bearishObs);
-        }
+        MitigateOrderBlocks(_bullishObs);
+        MitigateOrderBlocks(_bearishObs);
+        if (ObHideOverlap)
+            HideOverlappingOrderBlocks();
+
+        UpdateOrderBlockActivity(_bullishObs);
+        UpdateOrderBlockActivity(_bearishObs);
 
         if (ShowFvg)
         {
@@ -159,8 +347,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         int obShown = Math.Max(0, OrderBlocksCount);
         for (int i = 0; i < Math.Min(obShown, _bullishObs.Count); i++) 
         { 
-            // Bug fix: only re-run delta refinement for blocks that haven't been
-            // confirmed yet (live bar). Confirmed blocks have stable boundaries.
             if (!_bullishObs[i].IsDeltaRefined)
                 RefineOrderBlockWithDelta(_bullishObs[i]);
             Consider(_bullishObs[i].Top); 
@@ -187,10 +373,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
 
     protected override bool OnTryGetMinMax(int fromOffset, int toOffset, out double min, out double max)
     {
-        // Our zones are anchored in the past but drawn extending toward the present, so rather
-        // than attributing them to a specific offset range we simply union in whatever is
-        // currently on screen — harmless over-inclusion that keeps the price axis correct
-        // without needing precise per-offset attribution (see the accompanying notes).
         if (!double.IsNaN(_drawnMin) && !double.IsNaN(_drawnMax) && (ShowOrderBlocks || ShowFvg))
         {
             min = _drawnMin;
@@ -203,3 +385,4 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         return false;
     }
 }
+

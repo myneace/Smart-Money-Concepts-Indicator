@@ -7,62 +7,75 @@ public partial class SmartMoneyConceptsIndicator
 {
     #region Order block creation
 
-    // Creates an order block zone positioned entirely from footprint delta data.
-    // Mirrors Indicator2's hard-require pattern: if the cluster/footprint data for
-    // the origin candle is not available (feed has no order-flow data, or data has
-    // not finished loading yet), the OB is NOT created — there is no OHLC fallback.
-    //
-    // originAbsIdx  – absolute bar index (SeekOriginHistory.Begin) of the origin candle.
-    // originOffset  – bars-back offset from the current bar (for OHLC candle sizing only).
-    private bool CreateOrderBlock(List<OrderBlockZone> list, bool isBullish, double edgePrice, int originOffset, int originAbsIdx)
+    // Creates an order block zone positioned from swing profile value area / footprint delta.
+    private bool CreateOrderBlock(List<OrderBlockZone> list, bool isBullish, double edgePrice, int originOffset, int originAbsIdx, int swingStartAbsIdx = -1)
     {
-        // Resolve the peak delta price first. Without it we have no valid zone.
-        int idx = FindBarIndexByTime(this.Time(originOffset));
-        if (idx < 0)
+        if (originOffset < 0 || originOffset >= this.Count)
             return false;
 
-        double peakDeltaPrice = GetPeakDeltaPrice(idx, wantPositive: isBullish);
-        if (double.IsNaN(peakDeltaPrice))
-            return false; // No delta data available — do not create an OHLC-derived fallback block.
-
-        // Use the OHLC candle range solely to determine the zone HEIGHT,
-        // then centre that height on the real delta peak price.
+        DateTime originTime = this.Time(originOffset);
         double candleHigh = this.High(originOffset);
         double candleLow  = this.Low(originOffset);
         double height     = candleHigh - candleLow;
+        double tickSize   = this.Symbol?.TickSize ?? 0;
 
-        double tickSize = this.Symbol?.TickSize ?? 0;
-        if (tickSize > 0)
+        double newTop = candleHigh;
+        double newBottom = candleLow;
+        double newAvg = (candleHigh + candleLow) / 2.0;
+
+        SwingProfile? profile = null;
+        DateTime swingStartTime = DateTime.MinValue;
+
+        if (ObUseSwingValueArea)
         {
-            height = Math.Round(height / tickSize) * tickSize;
-            if (height < tickSize) height = tickSize;
+            swingStartTime = (swingStartAbsIdx >= 0 && swingStartAbsIdx < this.Count) 
+                ? TimeAt(swingStartAbsIdx) 
+                : TimeAt(_structureLocIdx);
+
+            profile = GetOrBuildSwingProfile(swingStartTime, originTime);
         }
 
-        double newTop    = peakDeltaPrice + height / 2.0;
-        double newBottom = peakDeltaPrice - height / 2.0;
+        bool hasProfile = profile != null && profile.IsValid;
+        if (hasProfile && profile != null)
+        {
+            newTop    = profile.ValueAreaHigh;
+            newBottom = profile.ValueAreaLow;
+            newAvg    = profile.Vwap;
+
+            // Clamp to swing price boundaries as last-resort guard
+            newTop    = Math.Min(newTop, profile.PriceMax);
+            newBottom = Math.Max(newBottom, profile.PriceMin);
+
+            if (newTop <= newBottom)
+            {
+                newTop    = candleHigh;
+                newBottom = candleLow;
+                newAvg    = (candleHigh + candleLow) / 2.0;
+            }
+        }
+        // No profile: zone uses clean candle OHLC bounds (already initialized above).
+        // The old single-candle peak-delta centering logic has been removed per plan §13.
 
         if (tickSize > 0)
         {
             newTop    = Math.Round(newTop    / tickSize) * tickSize;
             newBottom = Math.Round(newBottom / tickSize) * tickSize;
+            newAvg    = Math.Round(newAvg    / tickSize) * tickSize;
         }
 
-        // Clamp to the candle's actual wick range.
-        if (newTop - newBottom > candleHigh - candleLow)
-        {
-            newTop    = candleHigh;
-            newBottom = candleLow;
-        }
-        else
-        {
-            if (newTop > candleHigh) { newTop = candleHigh; newBottom = candleHigh - height; }
-            else if (newBottom < candleLow) { newBottom = candleLow; newTop = candleLow + height; }
+        var (bottomThirdDelta, topThirdDelta, totalDelta) = GetMicroDeltaProfile(originOffset, candleLow, candleHigh);
+        bool isFortress = false;
+        double fortressLevel = double.NaN;
 
-            if (tickSize > 0)
-            {
-                newTop    = Math.Round(newTop    / tickSize) * tickSize;
-                newBottom = Math.Round(newBottom / tickSize) * tickSize;
-            }
+        if (isBullish && totalDelta > 0 && bottomThirdDelta >= totalDelta * (FortressDeltaThresholdPercent / 100.0))
+        {
+            isFortress = true;
+            fortressLevel = candleLow + height / 3.0;
+        }
+        else if (!isBullish && totalDelta < 0 && Math.Abs(topThirdDelta) >= Math.Abs(totalDelta) * (FortressDeltaThresholdPercent / 100.0))
+        {
+            isFortress = true;
+            fortressLevel = candleHigh - height / 3.0;
         }
 
         var zone = new OrderBlockZone
@@ -70,18 +83,32 @@ public partial class SmartMoneyConceptsIndicator
             IsBullish       = isBullish,
             Top             = newTop,
             Bottom          = newBottom,
-            Avg             = (newTop + newBottom) / 2.0,
-            OriginTime      = this.Time(originOffset),
+            Avg             = newAvg,
+            OriginTime      = originTime,
+            SwingStartTime  = swingStartTime,
             Volume          = this.Volume(originOffset),
             CandleDirection = this.Close(originOffset) > this.Open(originOffset) ? 1 : -1,
 
-            // The zone is already delta-positioned. Mark as refined only when the
-            // origin bar is confirmed (offset > 0); keep false for the live bar so
-            // it continues to track delta updates tick-by-tick.
-            IsDeltaRefined  = originOffset > 0,
+            IsDeltaRefined  = originOffset > 0 || hasProfile,
             OriginAbsIdx    = originAbsIdx,
             OriginalTop     = newTop,
-            OriginalBottom  = newBottom
+            OriginalBottom  = newBottom,
+
+            SwingPoc         = profile?.Poc ?? double.NaN,
+            SwingVwap        = profile?.Vwap ?? newAvg,
+            SwingVah         = profile?.ValueAreaHigh ?? newTop,
+            SwingVal         = profile?.ValueAreaLow ?? newBottom,
+            SwingPriceMin    = profile?.PriceMin ?? candleLow,
+            SwingPriceMax    = profile?.PriceMax ?? candleHigh,
+            SwingTotalVolume = profile?.TotalVolume ?? this.Volume(originOffset),
+            SwingLvn         = profile?.LVN ?? double.NaN,
+            SwingNetDelta    = profile?.NetDelta ?? totalDelta,
+            SwingDeltaRatio  = profile?.DeltaRatio ?? (this.Volume(originOffset) > 0 ? totalDelta / this.Volume(originOffset) : 0),
+            HasSwingProfile  = hasProfile,
+
+            IsFortressOb    = isFortress,
+            FortressLevel   = fortressLevel,
+            SessionOrigin   = GetSessionName(originTime)
         };
 
         list.Insert(0, zone);
@@ -93,16 +120,9 @@ public partial class SmartMoneyConceptsIndicator
         return true;
     }
 
-    #region Helpers — live-bar delta re-centring (confirmed bars only, no OHLC fallback)
+    #region Helpers — live-bar delta re-centring
 
-    // Re-centres the zone on the latest footprint delta peak for the origin bar.
-    // Called only for the live (unconfirmed) bar, where delta continues to change
-    // tick-by-tick until bar close.
-    //
-    // If footprint data is not yet available (returns NaN), the method returns without
-    // touching the zone — the existing delta-derived position is kept as-is, and the
-    // next call (next tick or next VolumeAnalysisData_Loaded repaint) will retry.
-    // There is NO fallback to OHLC boundaries.
+    // Re-evaluates unconfirmed live-bar order blocks
     private void RefineOrderBlockWithDelta(OrderBlockZone ob)
     {
         if (ob.IsDeltaRefined)
@@ -112,65 +132,57 @@ public partial class SmartMoneyConceptsIndicator
         if (idx < 0)
             return;
 
-        double peakDeltaPrice = GetPeakDeltaPrice(idx, wantPositive: ob.IsBullish);
-        if (double.IsNaN(peakDeltaPrice))
-            return; // Delta not yet available — keep current position, retry next tick/repaint.
-
-        double height = ob.OriginalTop - ob.OriginalBottom;
         int offset = (this.Count - 1) - idx;
         if (offset < 0 || offset >= this.Count)
             return;
 
-        double candleHigh = this.High(offset);
-        double candleLow  = this.Low(offset);
-
-        double tickSize = this.Symbol?.TickSize ?? 0;
-        if (tickSize > 0)
+        // For live developing swing order blocks
+        if (ObUseSwingValueArea && ob.OriginTime >= _zzLastPivotTime && _developingProfile != null && _developingProfile.IsValid)
         {
-            height = Math.Round(height / tickSize) * tickSize;
-            if (height < tickSize) height = tickSize;
+            ob.Top             = _developingProfile.ValueAreaHigh;
+            ob.Bottom          = _developingProfile.ValueAreaLow;
+            ob.Avg             = _developingProfile.Vwap;
+            ob.SwingPoc        = _developingProfile.Poc;
+            ob.SwingVwap       = _developingProfile.Vwap;
+            ob.SwingVah        = _developingProfile.ValueAreaHigh;
+            ob.SwingVal        = _developingProfile.ValueAreaLow;
+            ob.SwingLvn        = _developingProfile.LVN;
+            ob.SwingNetDelta   = _developingProfile.NetDelta;
+            ob.SwingDeltaRatio = _developingProfile.DeltaRatio;
+            ob.HasSwingProfile = true;
+
+            if (offset > 0)
+                ob.IsDeltaRefined = true;
+            return;
         }
 
-        double newTop    = peakDeltaPrice + height / 2.0;
-        double newBottom = peakDeltaPrice - height / 2.0;
-
-        if (tickSize > 0)
+        // For historical order blocks where footprint data loaded late
+        if (ObUseSwingValueArea && ob.OriginTime < _zzLastPivotTime)
         {
-            newTop    = Math.Round(newTop    / tickSize) * tickSize;
-            newBottom = Math.Round(newBottom / tickSize) * tickSize;
-        }
-
-        if (newTop - newBottom > (candleHigh - candleLow))
-        {
-            ob.Top    = candleHigh;
-            ob.Bottom = candleLow;
-        }
-        else
-        {
-            if (newTop > candleHigh)
+            DateTime startTime = ob.SwingStartTime != DateTime.MinValue ? ob.SwingStartTime : ob.OriginTime;
+            var histProfile = GetOrBuildSwingProfile(startTime, ob.OriginTime);
+            if (histProfile != null && histProfile.IsValid)
             {
-                newBottom = candleHigh - height;
-                newTop    = candleHigh;
+                ob.Top             = histProfile.ValueAreaHigh;
+                ob.Bottom          = histProfile.ValueAreaLow;
+                ob.Avg             = histProfile.Vwap;
+                ob.SwingPoc        = histProfile.Poc;
+                ob.SwingVwap       = histProfile.Vwap;
+                ob.SwingVah        = histProfile.ValueAreaHigh;
+                ob.SwingVal        = histProfile.ValueAreaLow;
+                ob.SwingLvn        = histProfile.LVN;
+                ob.SwingNetDelta   = histProfile.NetDelta;
+                ob.SwingDeltaRatio = histProfile.DeltaRatio;
+                ob.HasSwingProfile = true;
+                ob.IsDeltaRefined  = true;
+                return;
             }
-            else if (newBottom < candleLow)
-            {
-                newTop    = candleLow + height;
-                newBottom = candleLow;
-            }
-
-            if (tickSize > 0)
-            {
-                newTop    = Math.Round(newTop    / tickSize) * tickSize;
-                newBottom = Math.Round(newBottom / tickSize) * tickSize;
-            }
-
-            ob.Top    = newTop;
-            ob.Bottom = newBottom;
         }
 
-        ob.Avg = (ob.Top + ob.Bottom) / 2.0;
-
-        // Freeze refinement once the bar is confirmed (offset > 0).
+        // No profile available yet (footprint still loading) — zone keeps its OHLC
+        // bounds from creation. The old single-candle peak-delta centering has been
+        // removed per plan §13. Freeze refinement for confirmed bars so we don't
+        // re-enter this path on every tick.
         if (offset > 0)
             ob.IsDeltaRefined = true;
     }
@@ -198,12 +210,173 @@ public partial class SmartMoneyConceptsIndicator
 
     private void MitigateOrderBlocks(List<OrderBlockZone> list)
     {
+        double currentAtr = AtrAt(0);
+        double atrThreshold = double.IsNaN(currentAtr) ? 0 : 0.5 * currentAtr;
+
         for (int i = list.Count - 1; i >= 0; i--)
         {
             var ob = list[i];
+
+            // ── Wyckoff Spring / Upthrust (Absorption Trap / Downthrust) ──────────
+            // Downthrust / Spring: bullish OB whose bottom is briefly violated but price closes back inside.
+            //                      Net selling in breach zone confirmed via footprint (or price action alone).
+            // Upthrust: bearish OB whose top is briefly violated but price closes back inside.
+            //           Net buying in breach zone confirmed via footprint (or price action alone).
             if (!ob.IsBreaker)
             {
-                if (ObMitigationTriggered(ob, testBreakingDown: ob.IsBullish))
+                if (ob.IsBullish)
+                {
+                    if (this.Low(0) < ob.Bottom && this.Close(0) >= ob.Bottom)
+                    {
+                        bool hasFootprint = HasFootprintData(0);
+                        var (_, _, breachDelta) = GetMicroDeltaProfile(0, this.Low(0), ob.Bottom);
+                        // Footprint delta confirms aggressive sellers absorbed, or price-action rejection pinbar
+                        if (!hasFootprint || breachDelta <= 0)
+                        {
+                            ob.IsSpringActive = true;
+                            ob.HasSpringTrap = true;
+                            ob.SpringTriggeredBarIndex = this.Count - 1;
+                            ob.SpringTriggerTime = this.Time(0);
+                            ob.SpringTriggerPrice = this.Low(0);
+                            ob.SpringBreachingDelta = breachDelta;
+                        }
+                    }
+                }
+                else
+                {
+                    if (this.High(0) > ob.Top && this.Close(0) <= ob.Top)
+                    {
+                        bool hasFootprint = HasFootprintData(0);
+                        var (_, _, breachDelta) = GetMicroDeltaProfile(0, ob.Top, this.High(0));
+                        // Footprint delta confirms aggressive buyers absorbed, or price-action rejection pinbar
+                        if (!hasFootprint || breachDelta >= 0)
+                        {
+                            ob.IsSpringActive = true;
+                            ob.HasSpringTrap = true;
+                            ob.SpringTriggeredBarIndex = this.Count - 1;
+                            ob.SpringTriggerTime = this.Time(0);
+                            ob.SpringTriggerPrice = this.High(0);
+                            ob.SpringBreachingDelta = breachDelta;
+                        }
+                    }
+                }
+            }
+
+            // Active breaker-protection window expires after 10 bars, but HasSpringTrap remains true
+            if (ob.IsSpringActive && ob.SpringTriggeredBarIndex >= 0 && (this.Count - 1) - ob.SpringTriggeredBarIndex > 10)
+                ob.IsSpringActive = false;
+
+            // ── Approach Velocity / Volatility Decay (§10.12) & Approach Combat (§10.6) ──
+            if (!ob.IsBreaker && atrThreshold > 0)
+            {
+                bool inProximity = ob.IsBullish
+                    // Demand side: price approaching from above — Low is falling toward the OB Top
+                    ? (this.Low(0) <= ob.Top + atrThreshold && this.High(0) >= ob.Bottom - atrThreshold)
+                    // Supply side: price approaching from below — High is rising toward the OB Bottom
+                    : (this.High(0) >= ob.Bottom - atrThreshold && this.High(0) <= ob.Top + atrThreshold);
+
+                if (inProximity && this.Count >= 4)
+                {
+                    // Collect per-bar absolute deltas and ranges for the 3 approach bars
+                    double[] barAbsDelta = new double[3];
+                    double sumAbsDelta = 0;
+                    double sumRange = 0;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        var (_, _, barDelta) = GetMicroDeltaProfile(k, this.Low(k), this.High(k));
+                        barAbsDelta[k] = Math.Abs(barDelta);
+                        sumAbsDelta += barAbsDelta[k];
+                        double barRange = this.High(k) - this.Low(k);
+                        if (barRange > 0) sumRange += barRange;
+                    }
+
+                    if (sumRange > 0)
+                    {
+                        double approachRatio = sumAbsDelta / sumRange;
+
+                        // Baseline: rolling 10-bar baseline delta density preceding the approach
+                        double baselineSumDelta = 0;
+                        double baselineSumRange = 0;
+                        int lookback = Math.Min(13, this.Count - 1);
+                        for (int k = 3; k < lookback; k++)
+                        {
+                            var (_, _, bDelta) = GetMicroDeltaProfile(k, this.Low(k), this.High(k));
+                            baselineSumDelta += Math.Abs(bDelta);
+                            double bRange = this.High(k) - this.Low(k);
+                            if (bRange > 0) baselineSumRange += bRange;
+                        }
+
+                        double baselineRatio = (baselineSumRange > 0 && baselineSumDelta > 0)
+                            ? (baselineSumDelta / baselineSumRange)
+                            : (ob.HasSwingProfile && ob.SwingTotalVolume > 0 && (ob.SwingPriceMax > ob.SwingPriceMin)
+                                ? (Math.Abs(ob.SwingNetDelta) / (ob.SwingPriceMax - ob.SwingPriceMin))
+                                : approachRatio);
+
+                        double absorptionThreshold = baselineRatio * AbsorptionRatioSd;
+                        double breakerThreshold    = baselineRatio / AbsorptionRatioSd;
+
+                        if (approachRatio > absorptionThreshold)
+                        {
+                            ob.IsAbsorptionWallActive = true;
+                            ob.IsBreakerRiskActive = false;
+                            ob.ApproachTriggeredBarIndex = this.Count - 1;
+                        }
+                        else if (approachRatio < breakerThreshold)
+                        {
+                            ob.IsBreakerRiskActive = true;
+                            ob.IsAbsorptionWallActive = false;
+                            ob.ApproachTriggeredBarIndex = this.Count - 1;
+                        }
+
+                        // ── §10.6 Approach Combat Metrics (Exhaustion vs. Attack) ──────────
+                        // barAbsDelta[0] = most recent bar, [1] = one bar back, [2] = two bars back.
+                        // We read time left-to-right as [2] → [1] → [0] (oldest → newest).
+                        //
+                        // Exhaustion: delta monotonically DECREASING (oldest > middle > newest)
+                        //   Condition: bar[2] > bar[1] && bar[1] > bar[0] && bar[2] > 0
+                        //   Interpretation: buyers/sellers running out of fuel → OB will hold.
+                        //
+                        // Attack: delta monotonically INCREASING (oldest < middle < newest)
+                        //   Condition: bar[2] < bar[1] && bar[1] < bar[0] && bar[0] > 0
+                        //   Interpretation: aggressive accumulation into the zone → OB under pressure.
+
+                        bool exhaustion = barAbsDelta[2] > barAbsDelta[1] && barAbsDelta[1] > barAbsDelta[0]
+                                          && barAbsDelta[2] > 0;
+                        bool attack     = barAbsDelta[2] < barAbsDelta[1] && barAbsDelta[1] < barAbsDelta[0]
+                                          && barAbsDelta[0] > 0;
+
+                        if (exhaustion)
+                        {
+                            ob.IsApproachExhaustion = true;
+                            ob.IsApproachAttack = false;
+                            ob.ApproachTriggeredBarIndex = this.Count - 1;
+                        }
+                        else if (attack)
+                        {
+                            ob.IsApproachAttack = true;
+                            ob.IsApproachExhaustion = false;
+                            ob.ApproachTriggeredBarIndex = this.Count - 1;
+                        }
+                    }
+                }
+
+                // Auto-expire approach markers after 15 bars if no longer in proximity
+                if (ob.ApproachTriggeredBarIndex >= 0 && (this.Count - 1) - ob.ApproachTriggeredBarIndex > 15)
+                {
+                    ob.IsAbsorptionWallActive = false;
+                    ob.IsBreakerRiskActive = false;
+                    ob.IsApproachExhaustion = false;
+                    ob.IsApproachAttack = false;
+                }
+            }
+
+            // ── Mitigation → Breaker Block ────────────────────────────────────────
+            // A spring-active OB is protected from mitigation on this bar because
+            // the plan treats the breach as confirmed absorption, NOT invalidation.
+            if (!ob.IsBreaker)
+            {
+                bool wouldMitigate = ObMitigationTriggered(ob, testBreakingDown: ob.IsBullish);
+                if (wouldMitigate && !ob.IsSpringActive)
                 {
                     ob.IsBreaker = true;
                     ob.BreakerTime = this.Time(0);

@@ -83,12 +83,7 @@ public partial class SmartMoneyConceptsIndicator
     /// <summary>When <see cref="_zzNewPivotThisTick"/> is true: the direction of the newly confirmed pivot.</summary>
     private bool _zzNewPivotIsHigh;
 
-    // ── Rollback support (mirrors the pattern in Indicator1.Core.cs) ──────────
-    private int              _zzLastBarCount = -1;
-    private PsarZigZagState  _zzCommittedState;
-    private List<PsarPivot>  _zzCommittedPivots = new();
-
-    // ── State snapshot struct (for rollback on multi-tick bars) ───────────────
+    // ── State snapshot struct (for master rollback on multi-tick bars) ───────
     private struct PsarZigZagState
     {
         // SAR
@@ -132,24 +127,6 @@ public partial class SmartMoneyConceptsIndicator
         {
             _zzNewPivotThisTick = false;
             return;
-        }
-
-        // ── Rollback / commit for multi-tick real-time bars (mirrors Indicator1) ──
-        if (this.Count > _zzLastBarCount)
-        {
-            // New bar opened: commit current state.
-            SavePsarZigZagState(ref _zzCommittedState);
-            _zzCommittedPivots = _zzLastBarCount == -1
-                ? new List<PsarPivot>()
-                : new List<PsarPivot>(_zzConfirmedPivots);
-            _zzLastBarCount = this.Count;
-        }
-        else
-        {
-            // Same bar, new tick: roll back to committed state before recomputing.
-            LoadPsarZigZagState(ref _zzCommittedState);
-            _zzConfirmedPivots.Clear();
-            _zzConfirmedPivots.AddRange(_zzCommittedPivots);
         }
 
         // Reset the one-tick signal before computing this tick.
@@ -418,10 +395,6 @@ public partial class SmartMoneyConceptsIndicator
 
         _zzNewPivotThisTick = false;
         _zzNewPivotIsHigh   = false;
-
-        _zzLastBarCount    = -1;
-        _zzCommittedState  = default;
-        _zzCommittedPivots.Clear();
         _zzConfirmedPivots.Clear();
     }
 }

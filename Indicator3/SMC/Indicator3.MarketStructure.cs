@@ -17,9 +17,9 @@ public partial class SmartMoneyConceptsIndicator
     }
 
     // Plain "push a brand new segment" (Pine's array.unshift with no prior truncation).
-    private void AddNewSegment(List<StructureSegment> segments, DateTime x1, DateTime x2, double y, string text, Color color, DashStyle style)
+    private void AddNewSegment(List<StructureSegment> segments, DateTime x1, DateTime x2, double y, string text, Color color, DashStyle style, SwingProfile? profile = null, int barCount = 1, string cvdLabel = "")
     {
-        segments.Insert(0, new StructureSegment
+        var seg = new StructureSegment
         {
             X1 = x1,
             X2 = x2,
@@ -27,20 +27,40 @@ public partial class SmartMoneyConceptsIndicator
             Text = text,
             LineColor = color,
             Style = style,
-            ShowBubble = ShowBubbles
-        });
+            ShowBubble = ShowBubbles,
+            BarCount = barCount,
+            CvdDivergenceLabel = cvdLabel
+        };
+
+        if (profile != null && profile.IsValid)
+        {
+            seg.SegmentPoc = profile.Poc;
+            seg.SegmentVwap = profile.Vwap;
+            seg.SegmentNetDelta = profile.NetDelta;
+            seg.SegmentDeltaRatio = profile.DeltaRatio;
+            seg.HasSegmentProfile = true;
+        }
+
+        segments.Insert(0, seg);
         TrimSegments(segments);
     }
 
     // The "sweep" pattern: truncate + dot + relabel-to-"x" the current most-recent segment, then
     // start a fresh one at the new level (Pine's dw.x2/style/txt update followed by a fresh unshift).
-    private void MarkSweptAndStartNew(List<StructureSegment> segments, DateTime now, double level, Color color, string newText)
+    private void MarkSweptAndStartNew(List<StructureSegment> segments, DateTime now, double level, Color color, string newText, bool isBullishSweep)
     {
         if (segments.Count > 0)
         {
             segments[0].X2 = now;
             segments[0].Style = DashStyle.Dot;
             segments[0].Text = "x";
+
+            // Evaluate sweep order flow absorption at the wick
+            var (_, _, wickDelta) = GetMicroDeltaProfile(0, this.Low(0), this.High(0));
+            if ((isBullishSweep && wickDelta > 0) || (!isBullishSweep && wickDelta < 0))
+            {
+                segments[0].IsAbsorptionSweep = true;
+            }
         }
         AddNewSegment(segments, now, now, level, newText, color, DashStyle.Dash);
     }
@@ -55,22 +75,10 @@ public partial class SmartMoneyConceptsIndicator
         Color upCss = BullishStructureColor;
         Color dnCss = BearishStructureColor;
 
-        // Bug fix: stage transitions and OB creation must only happen on a confirmed
-        // (closed) bar. Tick updates may cause mid-bar close fluctuations that would
-        // otherwise produce duplicate order blocks from a single price bar.
-        // _barConfirmedForStructure is set in OnUpdate before this call.
-        bool barConfirmed = _barConfirmedForStructure;
-
         // --- order block edge candidates, computed up front every bar (mirrors the top of structure()) ---
         int idbull = FindExtremeOffset(useMax: false, useOb: true); // lowest low since structure origin
         int idbear = FindExtremeOffset(useMax: true, useOb: true);  // highest high since structure origin
 
-        // NOTE ON THE ATR USED HERE: the source script declares an *outer*, length-scaled ATR
-        // (ta.atr(200) * ObAtrLength/5) that is otherwise unreferenced, and a same-named *inner*
-        // raw ta.atr(200) local later in the same function. Pine's scoping makes it ambiguous
-        // which one the order-block edge math actually sees. We use the length-scaled version,
-        // since that's the only reading under which the exposed "ATR Divisor Length" input has
-        // any effect at all — see the accompanying notes for the full explanation.
         double effAtrBear = AtrAt(idbear) * (ObAtrLength / 5.0);
         double effAtrBull = AtrAt(idbull) * (ObAtrLength / 5.0);
 
@@ -89,32 +97,19 @@ public partial class SmartMoneyConceptsIndicator
         }
 
         // --- swing extreme tracking (feeds crossUp / crossDn) ---
-        // When UsePsarZigZag is enabled the cross signals come from confirmed PSAR ZigZag
-        // pivot flips rather than the raw bar-extreme tracker.  This produces fewer, higher-
-        // quality structural breaks anchored at PSAR-confirmed turning points.
-        //
-        // Mapping:
-        //   A newly confirmed ZigZag LOW  (SAR flipped bullish) → crossUp  signal
-        //     (price was falling, SAR caught the low, signals potential upswing start)
-        //   A newly confirmed ZigZag HIGH (SAR flipped bearish) → crossDn signal
-        //     (price was rising, SAR caught the high, signals potential downswing start)
         bool crossUp, crossDn;
 
         if (UsePsarZigZag)
         {
             // Use the one-tick signal from UpdatePsarZigZag().
-            // _zzNewPivotThisTick is true only on the exact tick a SAR flip occurs.
             crossUp = _zzNewPivotThisTick && !_zzNewPivotIsHigh;  // confirmed LOW  → up
             crossDn = _zzNewPivotThisTick &&  _zzNewPivotIsHigh;  // confirmed HIGH → down
 
-            // Keep the legacy _swingUp/_swingDn fields in sync with the ZigZag extremes
-            // so any code that might reference them stays coherent.
             if (!double.IsNaN(_zzLastConfirmedHighPrice)) _swingUp = _zzLastConfirmedHighPrice;
             if (!double.IsNaN(_zzLastConfirmedLowPrice))  _swingDn = _zzLastConfirmedLowPrice;
         }
         else
         {
-            // Original raw bar-extreme crossover (fallback / legacy mode).
             if (double.IsNaN(_swingUp)) _swingUp = this.High(0);
             if (double.IsNaN(_swingDn)) _swingDn = this.Low(0);
 
@@ -140,10 +135,6 @@ public partial class SmartMoneyConceptsIndicator
             _structureLocIdx = this.Count - 1;
             _tempExtremeIdx  = this.Count - 1;
 
-            // Seed the initial BOS/CHoCH levels.
-            // With PSAR ZigZag: prefer the first confirmed high/low if already available
-            // (they may already be set by the time stage-0 runs on bar > 2).  Fall back
-            // to the current bar's raw high/low, same as the original.
             double initBos   = (UsePsarZigZag && !double.IsNaN(_zzLastConfirmedHighPrice))
                                    ? _zzLastConfirmedHighPrice : this.High(0);
             double initChoch = (UsePsarZigZag && !double.IsNaN(_zzLastConfirmedLowPrice))
@@ -164,21 +155,16 @@ public partial class SmartMoneyConceptsIndicator
         // --- stage 1: waiting for the first break to establish an initial trend ---
         if (_structureStage == 1)
         {
-            // Update the initial levels when a new PSAR pivot arrives (stage-1 only).
-            // This keeps the seeded BOS/CHoCH levels fresh while price is still
-            // discovering the first trend direction.
             if (UsePsarZigZag && _zzNewPivotThisTick)
             {
                 if (!_zzNewPivotIsHigh && !double.IsNaN(_zzLastConfirmedLowPrice))
                 {
-                    // New confirmed low → update the CHoCH (support) seed.
                     _chochLevel = _zzLastConfirmedLowPrice;
                     if (draw && _bearSegments.Count > 0)
                         _bearSegments[0].Y = _chochLevel;
                 }
                 else if (_zzNewPivotIsHigh && !double.IsNaN(_zzLastConfirmedHighPrice))
                 {
-                    // New confirmed high → update the BOS (resistance) seed.
                     _bosLevel = _zzLastConfirmedHighPrice;
                     if (draw && _bullSegments.Count > 0)
                         _bullSegments[0].Y = _bosLevel;
@@ -189,18 +175,19 @@ public partial class SmartMoneyConceptsIndicator
             {
                 _chochLevel = this.Low(0);
                 if (draw)
-                    MarkSweptAndStartNew(_bearSegments, this.Time(0), this.Low(0), dnCss, "CHoCH");
+                    MarkSweptAndStartNew(_bearSegments, this.Time(0), this.Low(0), dnCss, "CHoCH", isBullishSweep: true);
             }
             else if (ShowSweeps && this.High(0) >= _bosLevel && this.Close(0) <= _bosLevel)
             {
                 _bosLevel = this.High(0);
                 if (draw)
-                    MarkSweptAndStartNew(_bullSegments, this.Time(0), this.High(0), upCss, "CHoCH");
+                    MarkSweptAndStartNew(_bullSegments, this.Time(0), this.High(0), upCss, "CHoCH", isBullishSweep: false);
             }
-            // Bug fix: only create OB + advance stage on a confirmed bar, not on mid-tick closes.
-            else if (barConfirmed && this.Close(0) <= _chochLevel)
+            else if (this.Close(0) <= _chochLevel)
             {
-                CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull);
+                // Downside CHoCH → downtrend established → create a Supply Block (Bearish OB)
+                // The last swing high before the break is where sellers loaded: that is idbear / btmP
+                CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear);
                 _lastEventType = "choch";
                 _trend = -1;
                 _chochLevel = _bosLevel;
@@ -216,9 +203,11 @@ public partial class SmartMoneyConceptsIndicator
                     _bearSegments[0].Style = DashStyle.Solid;
                 }
             }
-            else if (barConfirmed && this.Close(0) >= _bosLevel)
+            else if (this.Close(0) >= _bosLevel)
             {
-                CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear);
+                // Upside CHoCH → uptrend established → create a Demand Block (Bullish OB)
+                // The last swing low before the break is where buyers loaded: that is idbull / topP
+                CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull);
                 _lastEventType = "choch";
                 _trend = 1;
                 _bosLevel = double.NaN;
@@ -236,8 +225,7 @@ public partial class SmartMoneyConceptsIndicator
         }
 
         // --- stage 2: established trend, tracking BOS (continuation) / CHoCH (reversal) ---
-        // Bug fix: only run the trend engine on a confirmed bar to prevent duplicate OBs.
-        if (_structureStage == 2 && barConfirmed)
+        if (_structureStage == 2)
         {
             if (_trend == -1)
                 ProcessBearishTrend(draw, upCss, dnCss, idbull, idbear, topP, btmP, crossUp);
@@ -259,8 +247,6 @@ public partial class SmartMoneyConceptsIndicator
         // UsePsarZigZag is active; fall back to the traditional SwingLength-period pivot.
         if (UsePsarZigZag)
         {
-            // A newly confirmed ZigZag HIGH while in a bearish trend can tighten the
-            // CHoCH level to a fresher, PSAR-confirmed resistance point.
             if (_zzNewPivotThisTick && _zzNewPivotIsHigh
                 && !double.IsNaN(_zzLastConfirmedHighPrice)
                 && !double.IsNaN(_bosLevel)
@@ -301,18 +287,12 @@ public partial class SmartMoneyConceptsIndicator
 
         if (double.IsNaN(_bosLevel))
         {
-            // crossUp == true when a ZigZag LOW is confirmed (PSAR mode) or when
-            // a new raw-bar high extreme is printed (legacy mode).
-            // In PSAR mode we also require the low to be confirmed (the crossUp signal
-            // IS the pivot confirmation — no additional candle-color filter needed
-            // because PSAR already smooths out single-candle noise).
             bool bosSignal = UsePsarZigZag
-                ? crossUp   // pure PSAR flip confirmation
+                ? crossUp
                 : (crossUp && this.Close(0) > this.Open(0) && this.Close(1) > this.Open(1));
 
             if (bosSignal)
             {
-                // Anchor BOS at the PSAR-confirmed low (ZigZag mode) or raw extreme (legacy).
                 _bosLevel = UsePsarZigZag && !double.IsNaN(_zzLastConfirmedLowPrice)
                     ? _zzLastConfirmedLowPrice
                     : _mainExtreme;
@@ -341,12 +321,59 @@ public partial class SmartMoneyConceptsIndicator
         {
             _bosLevel = this.Low(0);
             if (draw)
-                MarkSweptAndStartNew(_bearSegments, this.Time(0), this.Low(0), dnCss, "BOS");
+                MarkSweptAndStartNew(_bearSegments, this.Time(0), this.Low(0), dnCss, "BOS", isBullishSweep: true);
         }
         else if (!double.IsNaN(_bosLevel) && this.Close(0) <= _bosLevel)
         {
+            // Build preceding swing profile for volume verification & CVD analysis
+            DateTime swingStart = TimeAt(_structureLocIdx);
+            var profile = GetOrBuildSwingProfile(swingStart, this.Time(0));
+            int barCount = Math.Max(1, (this.Count - 1) - _structureLocIdx);
+
             _lastEventType = "bos";
-            CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear);
+            CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear, swingStartAbsIdx: _structureLocIdx);
+
+            // CVD divergence check
+            string cvdLabel = "";
+            if (profile != null && profile.IsValid && _bearSegments.Count > 1)
+            {
+                StructureSegment? prevSeg = null;
+                for (int s = 1; s < _bearSegments.Count; s++)
+                {
+                    if (_bearSegments[s].Text != "x")
+                    {
+                        if (!_bearSegments[s].HasSegmentProfile && _bearSegments[s].X1 < _bearSegments[s].X2)
+                        {
+                            var prevProf = GetOrBuildSwingProfile(_bearSegments[s].X1, _bearSegments[s].X2);
+                            if (prevProf != null && prevProf.IsValid)
+                            {
+                                _bearSegments[s].SegmentPoc = prevProf.Poc;
+                                _bearSegments[s].SegmentVwap = prevProf.Vwap;
+                                _bearSegments[s].SegmentNetDelta = prevProf.NetDelta;
+                                _bearSegments[s].SegmentDeltaRatio = prevProf.DeltaRatio;
+                                _bearSegments[s].HasSegmentProfile = true;
+                                _bearSegments[s].BarCount = Math.Max(1, CountBarsBetween(_bearSegments[s].X1, _bearSegments[s].X2));
+                            }
+                        }
+
+                        if (_bearSegments[s].HasSegmentProfile && _bearSegments[s].BarCount > 0)
+                        {
+                            prevSeg = _bearSegments[s];
+                            break;
+                        }
+                    }
+                }
+
+                if (prevSeg != null)
+                {
+                    double prevNormDelta = prevSeg.SegmentNetDelta / prevSeg.BarCount;
+                    double currNormDelta = profile.NetDelta / barCount;
+                    // Lower low in price with higher (less negative / positive) normalized delta = Bullish CVD Div
+                    if (currNormDelta > prevNormDelta)
+                        cvdLabel = "BOS (Bullish CVD Div)";
+                }
+            }
+
             int id = FindExtremeOffset(useMax: true, useOb: false);
             _structureLocIdx = (this.Count - 1) - id;
             _bosLevel = double.NaN;
@@ -354,8 +381,29 @@ public partial class SmartMoneyConceptsIndicator
 
             if (draw)
             {
-                if (_bearSegments.Count > 0) { _bearSegments[0].X2 = this.Time(0); _bearSegments[0].Style = DashStyle.Solid; }
-                if (_bullSegments.Count > 0) { _bullSegments[0].X1 = this.Time(id); _bullSegments[0].X2 = this.Time(0); _bullSegments[0].Y = this.High(id); }
+                if (_bearSegments.Count > 0)
+                {
+                    _bearSegments[0].X2 = this.Time(0);
+                    _bearSegments[0].Style = DashStyle.Solid;
+                    if (!string.IsNullOrEmpty(cvdLabel))
+                        _bearSegments[0].CvdDivergenceLabel = cvdLabel;
+
+                    if (profile != null && profile.IsValid)
+                    {
+                        _bearSegments[0].SegmentPoc = profile.Poc;
+                        _bearSegments[0].SegmentVwap = profile.Vwap;
+                        _bearSegments[0].SegmentNetDelta = profile.NetDelta;
+                        _bearSegments[0].SegmentDeltaRatio = profile.DeltaRatio;
+                        _bearSegments[0].HasSegmentProfile = true;
+                        _bearSegments[0].BarCount = barCount;
+                    }
+                }
+                if (_bullSegments.Count > 0)
+                {
+                    _bullSegments[0].X1 = this.Time(id);
+                    _bullSegments[0].X2 = this.Time(0);
+                    _bullSegments[0].Y = this.High(id);
+                }
             }
         }
 
@@ -364,12 +412,12 @@ public partial class SmartMoneyConceptsIndicator
         {
             _chochLevel = this.High(0);
             if (draw)
-                MarkSweptAndStartNew(_bullSegments, this.Time(0), this.High(0), upCss, "CHoCH");
+                MarkSweptAndStartNew(_bullSegments, this.Time(0), this.High(0), upCss, "CHoCH", isBullishSweep: false);
         }
         else if (this.Close(0) >= _chochLevel)
         {
             _lastEventType = "choch";
-            CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull);
+            CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull, swingStartAbsIdx: _structureLocIdx);
             int id = FindExtremeOffset(useMax: false, useOb: false);
 
             if (double.IsNaN(_bosLevel))
@@ -377,7 +425,7 @@ public partial class SmartMoneyConceptsIndicator
                 _chochLevel = this.Low(id);
                 if (draw)
                 {
-                    AddNewSegment(_bullSegments, this.Time(0), this.Time(0), this.Low(0), "BOS", dnCss, DashStyle.Dash);
+                    AddNewSegment(_bearSegments, this.Time(0), this.Time(0), this.Low(0), "BOS", dnCss, DashStyle.Dash);
                     if (_bearSegments.Count > 0)
                         _bearSegments[0].X1 = TimeAt(_tempExtremeIdx);
                 }
@@ -409,6 +457,24 @@ public partial class SmartMoneyConceptsIndicator
                 }
             }
         }
+
+        // Soft VWAP warning check (bearish trend: warning if price bounces above swing VWAP before CHoCH)
+        if (ShowVwapWarning)
+        {
+            double swingVwap = _developingProfile != null && _developingProfile.IsValid 
+                ? _developingProfile.Vwap 
+                : (_bearSegments.Count > 0 && _bearSegments[0].HasSegmentProfile ? _bearSegments[0].SegmentVwap : double.NaN);
+
+            if (!double.IsNaN(swingVwap) && this.Close(0) > swingVwap && this.Close(0) < _chochLevel)
+            {
+                _softVwapWarningLevel = swingVwap;
+                _softVwapWarningTime = this.Time(0);
+            }
+            else if (this.Close(0) <= swingVwap || this.Close(0) >= _chochLevel)
+            {
+                _softVwapWarningLevel = double.NaN;
+            }
+        }
     }
 
     // trend == 1 branch — mirror of ProcessBearishTrend with bull/bear sides swapped.
@@ -422,15 +488,12 @@ public partial class SmartMoneyConceptsIndicator
 
         if (double.IsNaN(_bosLevel))
         {
-            // crossDn == true when a ZigZag HIGH is confirmed (PSAR mode) or when
-            // a new raw-bar low extreme is printed (legacy mode).
             bool bosSignal = UsePsarZigZag
-                ? crossDn   // pure PSAR flip confirmation
+                ? crossDn
                 : (crossDn && this.Close(0) < this.Open(0) && this.Close(1) < this.Open(1));
 
             if (bosSignal)
             {
-                // Anchor BOS at the PSAR-confirmed high (ZigZag mode) or raw extreme (legacy).
                 _bosLevel = UsePsarZigZag && !double.IsNaN(_zzLastConfirmedHighPrice)
                     ? _zzLastConfirmedHighPrice
                     : _mainExtreme;
@@ -453,8 +516,6 @@ public partial class SmartMoneyConceptsIndicator
         // UsePsarZigZag is active; fall back to the traditional SwingLength-period pivot.
         if (UsePsarZigZag)
         {
-            // A newly confirmed ZigZag LOW while in a bullish trend can tighten the
-            // CHoCH level to a fresher, PSAR-confirmed support point.
             if (_zzNewPivotThisTick && !_zzNewPivotIsHigh
                 && !double.IsNaN(_zzLastConfirmedLowPrice)
                 && !double.IsNaN(_bosLevel)
@@ -503,12 +564,58 @@ public partial class SmartMoneyConceptsIndicator
         {
             _bosLevel = this.High(0);
             if (draw)
-                MarkSweptAndStartNew(_bullSegments, this.Time(0), this.High(0), upCss, "BOS");
+                MarkSweptAndStartNew(_bullSegments, this.Time(0), this.High(0), upCss, "BOS", isBullishSweep: false);
         }
         else if (!double.IsNaN(_bosLevel) && this.Close(0) >= _bosLevel)
         {
+            DateTime swingStart = TimeAt(_structureLocIdx);
+            var profile = GetOrBuildSwingProfile(swingStart, this.Time(0));
+            int barCount = Math.Max(1, (this.Count - 1) - _structureLocIdx);
+
             _lastEventType = "bos";
-            CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull);
+            CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull, swingStartAbsIdx: _structureLocIdx);
+
+            // CVD divergence check
+            string cvdLabel = "";
+            if (profile != null && profile.IsValid && _bullSegments.Count > 1)
+            {
+                StructureSegment? prevSeg = null;
+                for (int s = 1; s < _bullSegments.Count; s++)
+                {
+                    if (_bullSegments[s].Text != "x")
+                    {
+                        if (!_bullSegments[s].HasSegmentProfile && _bullSegments[s].X1 < _bullSegments[s].X2)
+                        {
+                            var prevProf = GetOrBuildSwingProfile(_bullSegments[s].X1, _bullSegments[s].X2);
+                            if (prevProf != null && prevProf.IsValid)
+                            {
+                                _bullSegments[s].SegmentPoc = prevProf.Poc;
+                                _bullSegments[s].SegmentVwap = prevProf.Vwap;
+                                _bullSegments[s].SegmentNetDelta = prevProf.NetDelta;
+                                _bullSegments[s].SegmentDeltaRatio = prevProf.DeltaRatio;
+                                _bullSegments[s].HasSegmentProfile = true;
+                                _bullSegments[s].BarCount = Math.Max(1, CountBarsBetween(_bullSegments[s].X1, _bullSegments[s].X2));
+                            }
+                        }
+
+                        if (_bullSegments[s].HasSegmentProfile && _bullSegments[s].BarCount > 0)
+                        {
+                            prevSeg = _bullSegments[s];
+                            break;
+                        }
+                    }
+                }
+
+                if (prevSeg != null)
+                {
+                    double prevNormDelta = prevSeg.SegmentNetDelta / prevSeg.BarCount;
+                    double currNormDelta = profile.NetDelta / barCount;
+                    // Higher high in price with lower (or negative) normalized delta = Bearish CVD Div
+                    if (currNormDelta < prevNormDelta)
+                        cvdLabel = "BOS (Bearish CVD Div)";
+                }
+            }
+
             int id = FindExtremeOffset(useMax: false, useOb: false);
             _structureLocIdx = (this.Count - 1) - id;
             _bosLevel = double.NaN;
@@ -516,8 +623,29 @@ public partial class SmartMoneyConceptsIndicator
 
             if (draw)
             {
-                if (_bullSegments.Count > 0) { _bullSegments[0].X2 = this.Time(0); _bullSegments[0].Style = DashStyle.Solid; }
-                if (_bearSegments.Count > 0) { _bearSegments[0].X1 = this.Time(id); _bearSegments[0].X2 = this.Time(0); _bearSegments[0].Y = this.Low(id); }
+                if (_bullSegments.Count > 0)
+                {
+                    _bullSegments[0].X2 = this.Time(0);
+                    _bullSegments[0].Style = DashStyle.Solid;
+                    if (!string.IsNullOrEmpty(cvdLabel))
+                        _bullSegments[0].CvdDivergenceLabel = cvdLabel;
+
+                    if (profile != null && profile.IsValid)
+                    {
+                        _bullSegments[0].SegmentPoc = profile.Poc;
+                        _bullSegments[0].SegmentVwap = profile.Vwap;
+                        _bullSegments[0].SegmentNetDelta = profile.NetDelta;
+                        _bullSegments[0].SegmentDeltaRatio = profile.DeltaRatio;
+                        _bullSegments[0].HasSegmentProfile = true;
+                        _bullSegments[0].BarCount = barCount;
+                    }
+                }
+                if (_bearSegments.Count > 0)
+                {
+                    _bearSegments[0].X1 = this.Time(id);
+                    _bearSegments[0].X2 = this.Time(0);
+                    _bearSegments[0].Y = this.Low(id);
+                }
             }
         }
 
@@ -526,12 +654,12 @@ public partial class SmartMoneyConceptsIndicator
         {
             _chochLevel = this.Low(0);
             if (draw)
-                MarkSweptAndStartNew(_bearSegments, this.Time(0), this.Low(0), dnCss, "CHoCH");
+                MarkSweptAndStartNew(_bearSegments, this.Time(0), this.Low(0), dnCss, "CHoCH", isBullishSweep: true);
         }
         else if (this.Close(0) <= _chochLevel)
         {
             _lastEventType = "choch";
-            CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear);
+            CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear, swingStartAbsIdx: _structureLocIdx);
             int id = FindExtremeOffset(useMax: true, useOb: false);
 
             if (double.IsNaN(_bosLevel))
@@ -569,6 +697,24 @@ public partial class SmartMoneyConceptsIndicator
                     _bullSegments[0].X2 = this.Time(0);
                     _bullSegments[0].Text = "CHoCH";
                 }
+            }
+        }
+
+        // Soft VWAP warning check (bullish trend: warning if price pulls below swing VWAP before CHoCH)
+        if (ShowVwapWarning)
+        {
+            double swingVwap = _developingProfile != null && _developingProfile.IsValid 
+                ? _developingProfile.Vwap 
+                : (_bullSegments.Count > 0 && _bullSegments[0].HasSegmentProfile ? _bullSegments[0].SegmentVwap : double.NaN);
+
+            if (!double.IsNaN(swingVwap) && this.Close(0) < swingVwap && this.Close(0) > _chochLevel)
+            {
+                _softVwapWarningLevel = swingVwap;
+                _softVwapWarningTime = this.Time(0);
+            }
+            else if (this.Close(0) >= swingVwap || this.Close(0) <= _chochLevel)
+            {
+                _softVwapWarningLevel = double.NaN;
             }
         }
     }

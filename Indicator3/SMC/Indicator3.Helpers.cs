@@ -140,6 +140,7 @@ public partial class SmartMoneyConceptsIndicator
     {
         int offset = (this.Count - 1) - absoluteIdx;
         if (offset < 0) offset = 0;
+        if (offset >= this.Count) offset = Math.Max(0, this.Count - 1);
         return this.Time(offset);
     }
 
@@ -251,6 +252,27 @@ public partial class SmartMoneyConceptsIndicator
         }
 
         return -1;
+    }
+
+    private int CountBarsBetween(DateTime t1, DateTime t2)
+    {
+        if (this.HistoricalData == null || this.Count == 0)
+            return 1;
+
+        int idx1 = FindBarIndexByTime(t1);
+        int idx2 = FindBarIndexByTime(t2);
+
+        if (idx1 >= 0 && idx2 >= 0)
+            return Math.Max(1, Math.Abs(idx2 - idx1));
+
+        TimeSpan dur = GetBarDuration();
+        if (dur > TimeSpan.Zero)
+        {
+            double bars = Math.Abs((t2 - t1).TotalSeconds / dur.TotalSeconds);
+            return Math.Max(1, (int)Math.Round(bars));
+        }
+
+        return 1;
     }
 
     #endregion

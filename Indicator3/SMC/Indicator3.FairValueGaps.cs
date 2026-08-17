@@ -19,21 +19,77 @@ public partial class SmartMoneyConceptsIndicator
         if (this.Count < 5) return;
 
         double thresholdAtr = AtrAt(2);
-        double blth = this.Low(2) + thresholdAtr * FvgThreshold;
-        double brth = this.High(2) - thresholdAtr * FvgThreshold;
+        double minGap = (FvgThreshold > 0 && !double.IsNaN(thresholdAtr)) ? thresholdAtr * FvgThreshold : 0.0;
 
-        bool upFvg = this.Low(1) > this.High(3) && this.Close(2) > blth;
-        bool dnFvg = this.Low(3) > this.High(1) && this.Close(2) < brth;
+        double bullGap = this.Low(1) - this.High(3);
+        double bearGap = this.Low(3) - this.High(1);
+
+        bool upFvg = bullGap > minGap && bullGap > 0;
+        bool dnFvg = bearGap > minGap && bearGap > 0;
+
+        DateTime swingStart = TimeAt(_structureLocIdx);
+        var profile = GetOrBuildSwingProfile(swingStart, this.Time(1));
 
         if (upFvg)
-            CreateFairValueGap(_bullishFvgs, bottom: this.High(3), top: this.Low(1), originTime: this.Time(3));
+            CreateFairValueGap(_bullishFvgs, bottom: this.High(3), top: this.Low(1), originTime: this.Time(2), swingStartTime: swingStart, profile: profile, isBullish: true);
         if (dnFvg)
-            CreateFairValueGap(_bearishFvgs, bottom: this.High(1), top: this.Low(3), originTime: this.Time(3));
+            CreateFairValueGap(_bearishFvgs, bottom: this.High(1), top: this.Low(3), originTime: this.Time(2), swingStartTime: swingStart, profile: profile, isBullish: false);
     }
 
-    private void CreateFairValueGap(List<FairValueGapZone> list, double bottom, double top, DateTime originTime)
+    private void CreateFairValueGap(List<FairValueGapZone> list, double bottom, double top, DateTime originTime, DateTime swingStartTime, SwingProfile? profile, bool isBullish)
     {
-        list.Insert(0, new FairValueGapZone { Top = top, Bottom = bottom, OriginTime = originTime });
+        double gapMid = (top + bottom) / 2.0;
+        double gapRatio = 0;
+        double vwap = double.NaN;
+        bool isPrem = false;
+        bool isVacuum = false;
+        double targetHvn = double.NaN;
+        double lvnMid = double.NaN;
+
+        if (profile != null && profile.IsValid)
+        {
+            vwap = profile.Vwap;
+            isPrem = isBullish ? (gapMid > profile.Vwap) : (gapMid < profile.Vwap);
+
+            double gapVol = 0;
+            foreach (var kvp in profile.PriceLevels)
+            {
+                if (kvp.Key >= bottom && kvp.Key <= top)
+                    gapVol += kvp.Value;
+            }
+
+            gapRatio = profile.TotalVolume > 0 ? (gapVol / profile.TotalVolume) : 0;
+
+            if (!double.IsNaN(profile.LVN))
+            {
+                lvnMid = profile.LVN;
+                if (bottom <= profile.LvnZoneHigh && top >= profile.LvnZoneLow)
+                {
+                    isVacuum = true;
+                }
+            }
+
+            if (gapRatio <= (FvgVacuumVolumeThresholdPercent / 100.0))
+                isVacuum = true;
+
+            targetHvn = profile.Poc;
+        }
+
+        var fvg = new FairValueGapZone
+        {
+            Top            = top,
+            Bottom         = bottom,
+            OriginTime     = originTime,
+            SwingStartTime = swingStartTime,
+            GapVolumeRatio = gapRatio,
+            SwingVwap      = vwap,
+            IsPremium      = isPrem,
+            IsVacuumFvg    = isVacuum,
+            TargetHvnPrice = targetHvn,
+            GapLvnMidpoint = lvnMid
+        };
+
+        list.Insert(0, fvg);
         while (list.Count > 500)
             list.RemoveAt(list.Count - 1);
     }
@@ -65,8 +121,6 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     fvg.IsBreaker = true;
                     fvg.BreakerTime = this.Time(0);
-                    if (FvgDisplayMode == SmcFvgDisplayMode.FairValueGap)
-                        list.RemoveAt(i);
                 }
             }
             else
@@ -77,23 +131,20 @@ public partial class SmartMoneyConceptsIndicator
         }
     }
 
-    private static bool RangesOverlap(double stuffTop, double stuffBtm, double currentTop, double currentBtm)
+    internal static bool RangesOverlap(double top1, double btm1, double top2, double btm2)
     {
-        if (stuffBtm > currentBtm && stuffBtm < currentTop) return true;
-        if (stuffTop < currentTop && stuffBtm > currentBtm) return true;
-        if (stuffTop > currentTop && stuffBtm < currentBtm) return true;
-        if (stuffTop < currentTop && stuffTop > currentBtm) return true;
-        return false;
+        double high1 = Math.Max(top1, btm1);
+        double low1  = Math.Min(top1, btm1);
+        double high2 = Math.Max(top2, btm2);
+        double low2  = Math.Min(top2, btm2);
+
+        return high1 >= low2 && low1 <= high2;
     }
 
     private void HideOverlappingFvgs()
     {
         RemoveSelfOverlapsFvg(_bullishFvgs);
         RemoveSelfOverlapsFvg(_bearishFvgs);
-        if (_bullishFvgs.Count > 0 && _bearishFvgs.Count > 0)
-            RemoveCrossOverlapsFvg(_bullishFvgs, _bearishFvgs);
-        if (_bullishFvgs.Count > 0 && _bearishFvgs.Count > 0)
-            RemoveCrossOverlapsFvg(_bearishFvgs, _bullishFvgs);
     }
 
     private void RemoveSelfOverlapsFvg(List<FairValueGapZone> list)
@@ -102,19 +153,16 @@ public partial class SmartMoneyConceptsIndicator
         for (int i = list.Count - 1; i >= 1; i--)
         {
             if (i >= list.Count) continue;
-            if (RangesOverlap(list[i].Top, list[i].Bottom, list[0].Top, list[0].Bottom))
-                list.RemoveAt(i);
-        }
-    }
-
-    private void RemoveCrossOverlapsFvg(List<FairValueGapZone> victim, List<FairValueGapZone> other)
-    {
-        for (int i = victim.Count - 1; i >= 0; i--)
-        {
-            if (other.Count == 0 || i >= victim.Count) continue;
-            var current = other[0];
-            if (RangesOverlap(victim[i].Top, victim[i].Bottom, current.Top, current.Bottom))
-                victim.RemoveAt(i);
+            for (int j = i - 1; j >= 0; j--)
+            {
+                if (j >= list.Count || i >= list.Count) break;
+                if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                {
+                    // If both are unmitigated or overlapping, prune the older one (index i)
+                    list.RemoveAt(i);
+                    break;
+                }
+            }
         }
     }
 
