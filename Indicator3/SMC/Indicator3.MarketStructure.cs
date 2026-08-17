@@ -55,8 +55,10 @@ public partial class SmartMoneyConceptsIndicator
             segments[0].Style = DashStyle.Dot;
             segments[0].Text = "x";
 
-            // Evaluate sweep order flow absorption at the wick
-            var (_, _, wickDelta) = GetMicroDeltaProfile(0, this.Low(0), this.High(0));
+            // BUG 6 FIX: Evaluate sweep absorption on the wick only, not the full bar.
+            // For a bullish sweep (low wick break) use bottomThirdDelta; for bearish use topThirdDelta.
+            var (bottomThird, topThird, _) = GetMicroDeltaProfile(0, this.Low(0), this.High(0));
+            double wickDelta = isBullishSweep ? bottomThird : topThird;
             if ((isBullishSweep && wickDelta > 0) || (!isBullishSweep && wickDelta < 0))
             {
                 segments[0].IsAbsorptionSweep = true;
@@ -83,7 +85,7 @@ public partial class SmartMoneyConceptsIndicator
         double effAtrBull = AtrAt(idbull) * (ObAtrLength / 5.0);
 
         double btmP, topP;
-        if (ObConstruction == SmcObConstruction.Length)
+        if (ObConstruction == SmcObConstruction.Length && !double.IsNaN(effAtrBear) && !double.IsNaN(effAtrBull))
         {
             double candBtm = this.High(idbear) - effAtrBear;
             btmP = candBtm < this.Low(idbear) ? this.Low(idbear) : candBtm;
@@ -201,6 +203,19 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     _bearSegments[0].X2 = this.Time(0);
                     _bearSegments[0].Style = DashStyle.Solid;
+                    if (_bearSegments[0].X1 < _bearSegments[0].X2)
+                    {
+                        var profile = GetOrBuildSwingProfile(_bearSegments[0].X1, _bearSegments[0].X2);
+                        if (profile != null && profile.IsValid)
+                        {
+                            _bearSegments[0].SegmentPoc = profile.Poc;
+                            _bearSegments[0].SegmentVwap = profile.Vwap;
+                            _bearSegments[0].SegmentNetDelta = profile.NetDelta;
+                            _bearSegments[0].SegmentDeltaRatio = profile.DeltaRatio;
+                            _bearSegments[0].HasSegmentProfile = true;
+                            _bearSegments[0].BarCount = Math.Max(1, CountBarsBetween(_bearSegments[0].X1, _bearSegments[0].X2));
+                        }
+                    }
                 }
             }
             else if (this.Close(0) >= _bosLevel)
@@ -220,6 +235,19 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     _bullSegments[0].X2 = this.Time(0);
                     _bullSegments[0].Style = DashStyle.Solid;
+                    if (_bullSegments[0].X1 < _bullSegments[0].X2)
+                    {
+                        var profile = GetOrBuildSwingProfile(_bullSegments[0].X1, _bullSegments[0].X2);
+                        if (profile != null && profile.IsValid)
+                        {
+                            _bullSegments[0].SegmentPoc = profile.Poc;
+                            _bullSegments[0].SegmentVwap = profile.Vwap;
+                            _bullSegments[0].SegmentNetDelta = profile.NetDelta;
+                            _bullSegments[0].SegmentDeltaRatio = profile.DeltaRatio;
+                            _bullSegments[0].HasSegmentProfile = true;
+                            _bullSegments[0].BarCount = Math.Max(1, CountBarsBetween(_bullSegments[0].X1, _bullSegments[0].X2));
+                        }
+                    }
                 }
             }
         }
@@ -306,7 +334,10 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     int off = (this.Count - 1) - _structureLocIdx;
                     if (off < 0) off = 0;
-                    AddNewSegment(_bearSegments, this.Time(off), this.Time(0), this.Low(off), "BOS", dnCss, DashStyle.Dash);
+                    // BUG 10 FIX: use _bosLevel as the Y coordinate so the dotted line is
+                    // anchored to the actual trigger price, not the raw candle low (which can
+                    // differ when the ZigZag confirmed pivot is used as _bosLevel).
+                    AddNewSegment(_bearSegments, this.Time(off), this.Time(0), _bosLevel, "BOS", dnCss, DashStyle.Dash);
                 }
             }
         }
@@ -328,6 +359,16 @@ public partial class SmartMoneyConceptsIndicator
             // Build preceding swing profile for volume verification & CVD analysis
             DateTime swingStart = TimeAt(_structureLocIdx);
             var profile = GetOrBuildSwingProfile(swingStart, this.Time(0));
+            bool volumeConfirmed = !RequireVolumeConfirmation || profile == null || !profile.IsValid || (profile.NetDelta < 0 && this.Close(0) < profile.Vwap);
+
+            if (!volumeConfirmed)
+            {
+                // BUG 3 FIX: still run the Soft VWAP warning update before returning so
+                // a stale warning line is not left on the chart when volume confirmation fails.
+                UpdateSoftVwapWarningBearish();
+                return;
+            }
+
             int barCount = Math.Max(1, (this.Count - 1) - _structureLocIdx);
 
             _lastEventType = "bos";
@@ -340,7 +381,7 @@ public partial class SmartMoneyConceptsIndicator
                 StructureSegment? prevSeg = null;
                 for (int s = 1; s < _bearSegments.Count; s++)
                 {
-                    if (_bearSegments[s].Text != "x")
+                    if (_bearSegments[s].Style == DashStyle.Solid && _bearSegments[s].Text == "BOS")
                     {
                         if (!_bearSegments[s].HasSegmentProfile && _bearSegments[s].X1 < _bearSegments[s].X2)
                         {
@@ -385,8 +426,7 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     _bearSegments[0].X2 = this.Time(0);
                     _bearSegments[0].Style = DashStyle.Solid;
-                    if (!string.IsNullOrEmpty(cvdLabel))
-                        _bearSegments[0].CvdDivergenceLabel = cvdLabel;
+                    _bearSegments[0].CvdDivergenceLabel = cvdLabel;
 
                     if (profile != null && profile.IsValid)
                     {
@@ -416,6 +456,13 @@ public partial class SmartMoneyConceptsIndicator
         }
         else if (this.Close(0) >= _chochLevel)
         {
+            DateTime swingStart = TimeAt(_structureLocIdx);
+            var chochProfile = GetOrBuildSwingProfile(swingStart, this.Time(0));
+            bool chochConfirmed = !RequireVolumeConfirmation || chochProfile == null || !chochProfile.IsValid || (chochProfile.NetDelta > 0 && this.Close(0) > chochProfile.Vwap);
+
+            if (!chochConfirmed)
+                return;
+
             _lastEventType = "choch";
             CreateOrderBlock(_bullishObs, true, topP, idbull, (this.Count - 1) - idbull, swingStartAbsIdx: _structureLocIdx);
             int id = FindExtremeOffset(useMax: false, useOb: false);
@@ -425,14 +472,20 @@ public partial class SmartMoneyConceptsIndicator
                 _chochLevel = this.Low(id);
                 if (draw)
                 {
-                    AddNewSegment(_bearSegments, this.Time(0), this.Time(0), this.Low(0), "BOS", dnCss, DashStyle.Dash);
-                    if (_bearSegments.Count > 0)
-                        _bearSegments[0].X1 = TimeAt(_tempExtremeIdx);
+                    int off = (this.Count - 1) - _tempExtremeIdx;
+                    if (off < 0) off = 0;
+                    AddNewSegment(_bearSegments, this.Time(off), this.Time(0), _chochLevel, "CHoCH", dnCss, DashStyle.Dash);
                 }
             }
             else
             {
                 _chochLevel = _bosLevel;
+                if (draw && _bearSegments.Count > 0)
+                {
+                    _bearSegments[0].X2 = this.Time(0);
+                    _bearSegments[0].Y = _chochLevel;
+                    _bearSegments[0].Text = "CHoCH";
+                }
             }
 
             _bosLevel = double.NaN;
@@ -443,37 +496,46 @@ public partial class SmartMoneyConceptsIndicator
 
             if (draw)
             {
+                // Finalize the broken structure line as a solid confirmed CHoCH
                 if (_bullSegments.Count > 0)
                 {
                     _bullSegments[0].X2 = this.Time(0);
                     _bullSegments[0].Text = "CHoCH";
                     _bullSegments[0].Style = DashStyle.Solid;
-                }
-                if (_bearSegments.Count > 0)
-                {
-                    _bearSegments[0].X2 = this.Time(0);
-                    _bearSegments[0].Y = _chochLevel;
-                    _bearSegments[0].Text = "CHoCH";
+                    if (chochProfile != null && chochProfile.IsValid)
+                    {
+                        _bullSegments[0].SegmentPoc = chochProfile.Poc;
+                        _bullSegments[0].SegmentVwap = chochProfile.Vwap;
+                        _bullSegments[0].SegmentNetDelta = chochProfile.NetDelta;
+                        _bullSegments[0].SegmentDeltaRatio = chochProfile.DeltaRatio;
+                        _bullSegments[0].HasSegmentProfile = true;
+                        _bullSegments[0].BarCount = Math.Max(1, CountBarsBetween(_bullSegments[0].X1, _bullSegments[0].X2));
+                    }
                 }
             }
         }
 
         // Soft VWAP warning check (bearish trend: warning if price bounces above swing VWAP before CHoCH)
-        if (ShowVwapWarning)
-        {
-            double swingVwap = _developingProfile != null && _developingProfile.IsValid 
-                ? _developingProfile.Vwap 
-                : (_bearSegments.Count > 0 && _bearSegments[0].HasSegmentProfile ? _bearSegments[0].SegmentVwap : double.NaN);
+        UpdateSoftVwapWarningBearish();
+    }
 
-            if (!double.IsNaN(swingVwap) && this.Close(0) > swingVwap && this.Close(0) < _chochLevel)
-            {
-                _softVwapWarningLevel = swingVwap;
+    private void UpdateSoftVwapWarningBearish()
+    {
+        if (!ShowVwapWarning) return;
+        double swingVwap = _developingProfile != null && _developingProfile.IsValid
+            ? _developingProfile.Vwap
+            : (_bearSegments.Count > 0 && _bearSegments[0].HasSegmentProfile ? _bearSegments[0].SegmentVwap : double.NaN);
+
+        if (!double.IsNaN(swingVwap) && this.Close(0) > swingVwap && this.Close(0) < _chochLevel)
+        {
+            if (double.IsNaN(_softVwapWarningLevel) || _softVwapWarningTime == DateTime.MinValue)
                 _softVwapWarningTime = this.Time(0);
-            }
-            else if (this.Close(0) <= swingVwap || this.Close(0) >= _chochLevel)
-            {
-                _softVwapWarningLevel = double.NaN;
-            }
+            _softVwapWarningLevel = swingVwap;
+        }
+        else if (this.Close(0) <= swingVwap || this.Close(0) >= _chochLevel)
+        {
+            _softVwapWarningLevel = double.NaN;
+            _softVwapWarningTime = DateTime.MinValue;
         }
     }
 
@@ -507,7 +569,10 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     int off = (this.Count - 1) - _structureLocIdx;
                     if (off < 0) off = 0;
-                    AddNewSegment(_bullSegments, this.Time(off), this.Time(0), this.High(off), "BOS", upCss, DashStyle.Dash);
+                    // BUG 10 FIX: use _bosLevel as the Y coordinate so the dotted line is
+                    // anchored to the actual trigger price, not the raw candle high (which can
+                    // differ when the ZigZag confirmed pivot is used as _bosLevel).
+                    AddNewSegment(_bullSegments, this.Time(off), this.Time(0), _bosLevel, "BOS", upCss, DashStyle.Dash);
                 }
             }
         }
@@ -570,6 +635,15 @@ public partial class SmartMoneyConceptsIndicator
         {
             DateTime swingStart = TimeAt(_structureLocIdx);
             var profile = GetOrBuildSwingProfile(swingStart, this.Time(0));
+            bool volumeConfirmed = !RequireVolumeConfirmation || profile == null || !profile.IsValid || (profile.NetDelta > 0 && this.Close(0) > profile.Vwap);
+
+            if (!volumeConfirmed)
+            {
+                // BUG 3 FIX: still run the Soft VWAP warning update before returning.
+                UpdateSoftVwapWarningBullish();
+                return;
+            }
+
             int barCount = Math.Max(1, (this.Count - 1) - _structureLocIdx);
 
             _lastEventType = "bos";
@@ -582,7 +656,7 @@ public partial class SmartMoneyConceptsIndicator
                 StructureSegment? prevSeg = null;
                 for (int s = 1; s < _bullSegments.Count; s++)
                 {
-                    if (_bullSegments[s].Text != "x")
+                    if (_bullSegments[s].Style == DashStyle.Solid && _bullSegments[s].Text == "BOS")
                     {
                         if (!_bullSegments[s].HasSegmentProfile && _bullSegments[s].X1 < _bullSegments[s].X2)
                         {
@@ -627,8 +701,7 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     _bullSegments[0].X2 = this.Time(0);
                     _bullSegments[0].Style = DashStyle.Solid;
-                    if (!string.IsNullOrEmpty(cvdLabel))
-                        _bullSegments[0].CvdDivergenceLabel = cvdLabel;
+                    _bullSegments[0].CvdDivergenceLabel = cvdLabel;
 
                     if (profile != null && profile.IsValid)
                     {
@@ -658,6 +731,13 @@ public partial class SmartMoneyConceptsIndicator
         }
         else if (this.Close(0) <= _chochLevel)
         {
+            DateTime swingStart = TimeAt(_structureLocIdx);
+            var chochProfile = GetOrBuildSwingProfile(swingStart, this.Time(0));
+            bool chochConfirmed = !RequireVolumeConfirmation || chochProfile == null || !chochProfile.IsValid || (chochProfile.NetDelta < 0 && this.Close(0) < chochProfile.Vwap);
+
+            if (!chochConfirmed)
+                return;
+
             _lastEventType = "choch";
             CreateOrderBlock(_bearishObs, false, btmP, idbear, (this.Count - 1) - idbear, swingStartAbsIdx: _structureLocIdx);
             int id = FindExtremeOffset(useMax: true, useOb: false);
@@ -667,14 +747,20 @@ public partial class SmartMoneyConceptsIndicator
                 _chochLevel = this.High(id);
                 if (draw)
                 {
-                    AddNewSegment(_bullSegments, this.Time(0), this.Time(0), this.High(0), "BOS", upCss, DashStyle.Dash);
-                    if (_bullSegments.Count > 0)
-                        _bullSegments[0].X1 = TimeAt(_tempExtremeIdx);
+                    int off = (this.Count - 1) - _tempExtremeIdx;
+                    if (off < 0) off = 0;
+                    AddNewSegment(_bullSegments, this.Time(off), this.Time(0), _chochLevel, "CHoCH", upCss, DashStyle.Dash);
                 }
             }
             else
             {
                 _chochLevel = _bosLevel;
+                if (draw && _bullSegments.Count > 0)
+                {
+                    _bullSegments[0].X2 = this.Time(0);
+                    _bullSegments[0].Y = _chochLevel;
+                    _bullSegments[0].Text = "CHoCH";
+                }
             }
 
             _bosLevel = double.NaN;
@@ -685,37 +771,46 @@ public partial class SmartMoneyConceptsIndicator
 
             if (draw)
             {
+                // Finalize the broken structure line as a solid confirmed CHoCH
                 if (_bearSegments.Count > 0)
                 {
                     _bearSegments[0].X2 = this.Time(0);
                     _bearSegments[0].Text = "CHoCH";
                     _bearSegments[0].Style = DashStyle.Solid;
-                }
-                if (_bullSegments.Count > 0)
-                {
-                    _bullSegments[0].Y = _chochLevel;
-                    _bullSegments[0].X2 = this.Time(0);
-                    _bullSegments[0].Text = "CHoCH";
+                    if (chochProfile != null && chochProfile.IsValid)
+                    {
+                        _bearSegments[0].SegmentPoc = chochProfile.Poc;
+                        _bearSegments[0].SegmentVwap = chochProfile.Vwap;
+                        _bearSegments[0].SegmentNetDelta = chochProfile.NetDelta;
+                        _bearSegments[0].SegmentDeltaRatio = chochProfile.DeltaRatio;
+                        _bearSegments[0].HasSegmentProfile = true;
+                        _bearSegments[0].BarCount = Math.Max(1, CountBarsBetween(_bearSegments[0].X1, _bearSegments[0].X2));
+                    }
                 }
             }
         }
 
         // Soft VWAP warning check (bullish trend: warning if price pulls below swing VWAP before CHoCH)
-        if (ShowVwapWarning)
-        {
-            double swingVwap = _developingProfile != null && _developingProfile.IsValid 
-                ? _developingProfile.Vwap 
-                : (_bullSegments.Count > 0 && _bullSegments[0].HasSegmentProfile ? _bullSegments[0].SegmentVwap : double.NaN);
+        UpdateSoftVwapWarningBullish();
+    }
 
-            if (!double.IsNaN(swingVwap) && this.Close(0) < swingVwap && this.Close(0) > _chochLevel)
-            {
-                _softVwapWarningLevel = swingVwap;
+    private void UpdateSoftVwapWarningBullish()
+    {
+        if (!ShowVwapWarning) return;
+        double swingVwap = _developingProfile != null && _developingProfile.IsValid
+            ? _developingProfile.Vwap
+            : (_bullSegments.Count > 0 && _bullSegments[0].HasSegmentProfile ? _bullSegments[0].SegmentVwap : double.NaN);
+
+        if (!double.IsNaN(swingVwap) && this.Close(0) < swingVwap && this.Close(0) > _chochLevel)
+        {
+            if (double.IsNaN(_softVwapWarningLevel) || _softVwapWarningTime == DateTime.MinValue)
                 _softVwapWarningTime = this.Time(0);
-            }
-            else if (this.Close(0) >= swingVwap || this.Close(0) <= _chochLevel)
-            {
-                _softVwapWarningLevel = double.NaN;
-            }
+            _softVwapWarningLevel = swingVwap;
+        }
+        else if (this.Close(0) >= swingVwap || this.Close(0) <= _chochLevel)
+        {
+            _softVwapWarningLevel = double.NaN;
+            _softVwapWarningTime = DateTime.MinValue;
         }
     }
 

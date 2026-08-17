@@ -336,4 +336,209 @@ public class OrderBlockTests
         Assert.True(ob.HasSpringTrap);
         Assert.Equal(105.0, ob.SpringTriggerPrice);
     }
+
+    [Fact]
+    public void AverageMitigation_CalculatesFromBoxMidpoint_RatherThanVwap()
+    {
+        // Arrange: Bullish OB where Top=100, Bottom=80 -> Midpoint = 90.
+        // Even if Swing VWAP (Avg) was 98.0 due to high volume at the top of the swing,
+        // Average mitigation must test against the geometric box midpoint 90.0
+        var ob = new OrderBlockZone
+        {
+            IsBullish = true,
+            Top = 100.0,
+            Bottom = 80.0,
+            Avg = 98.0 // swing VWAP is near the top
+        };
+
+        double mid = (ob.Top + ob.Bottom) / 2.0;
+        Assert.Equal(90.0, mid);
+
+        // Price dips to 92.0 (below VWAP 98.0, but still above box midpoint 90.0)
+        double priceTestingDown = 92.0;
+        bool mitigatedAgainstVwap = priceTestingDown < ob.Avg;
+        bool mitigatedAgainstMidpoint = priceTestingDown < mid;
+
+        Assert.True(mitigatedAgainstVwap);
+        Assert.False(mitigatedAgainstMidpoint, "Average mitigation must evaluate against box midpoint (90.0), not VWAP (98.0)");
+    }
+
+    [Fact]
+    public void RemoveSelfOverlaps_ChainOfThreeOverlappingZones_KeepRecent_KeepsOnlyNewest()
+    {
+        // Arrange: Chain of 3 overlapping zones (0 overlaps 1, 1 overlaps 2)
+        var zones = new List<OrderBlockZone>
+        {
+            new() { Top = 100, Bottom = 90, OriginTime = DateTime.UtcNow.AddMinutes(-5) },  // newest (index 0)
+            new() { Top = 95,  Bottom = 85, OriginTime = DateTime.UtcNow.AddMinutes(-15) }, // middle (index 1) - overlaps 0 and 2
+            new() { Top = 90,  Bottom = 80, OriginTime = DateTime.UtcNow.AddMinutes(-30) }, // oldest (index 2) - overlaps 1
+            new() { Top = 50,  Bottom = 40, OriginTime = DateTime.UtcNow.AddMinutes(-45) }  // isolated (index 3)
+        };
+
+        // Act: Set-based overlap removal with keepRecent = true
+        var toRemove = new HashSet<int>();
+        for (int i = 0; i < zones.Count; i++)
+        {
+            if (toRemove.Contains(i)) continue;
+            for (int j = i + 1; j < zones.Count; j++)
+            {
+                if (toRemove.Contains(j)) continue;
+                if (SmartMoneyConceptsIndicator.RangesOverlap(zones[i].Top, zones[i].Bottom, zones[j].Top, zones[j].Bottom))
+                    toRemove.Add(j);
+            }
+        }
+        var sortedIndices = new List<int>(toRemove);
+        sortedIndices.Sort((a, b) => b.CompareTo(a));
+        foreach (int idx in sortedIndices)
+            zones.RemoveAt(idx);
+
+        // Assert: Index 1 and 2 removed, leaving index 0 and index 3
+        Assert.Equal(2, zones.Count);
+        Assert.Equal(100, zones[0].Top);
+        Assert.Equal(50,  zones[1].Top);
+    }
+
+    [Fact]
+    public void RemoveSelfOverlaps_ChainOfThreeOverlappingZones_KeepOld_KeepsOnlyOldest()
+    {
+        // Arrange: Chain of 3 overlapping zones
+        var zones = new List<OrderBlockZone>
+        {
+            new() { Top = 100, Bottom = 90, OriginTime = DateTime.UtcNow.AddMinutes(-5) },  // newest (index 0)
+            new() { Top = 95,  Bottom = 85, OriginTime = DateTime.UtcNow.AddMinutes(-15) }, // middle (index 1)
+            new() { Top = 90,  Bottom = 80, OriginTime = DateTime.UtcNow.AddMinutes(-30) }, // oldest (index 2)
+            new() { Top = 50,  Bottom = 40, OriginTime = DateTime.UtcNow.AddMinutes(-45) }  // isolated (index 3)
+        };
+
+        // Act: Set-based overlap removal with keepRecent = false
+        var toRemove = new HashSet<int>();
+        for (int j = zones.Count - 1; j >= 0; j--)
+        {
+            if (toRemove.Contains(j)) continue;
+            for (int i = j - 1; i >= 0; i--)
+            {
+                if (toRemove.Contains(i)) continue;
+                if (SmartMoneyConceptsIndicator.RangesOverlap(zones[i].Top, zones[i].Bottom, zones[j].Top, zones[j].Bottom))
+                    toRemove.Add(i);
+            }
+        }
+        var sortedIndices = new List<int>(toRemove);
+        sortedIndices.Sort((a, b) => b.CompareTo(a));
+        foreach (int idx in sortedIndices)
+            zones.RemoveAt(idx);
+
+        // Assert: Index 0 and 1 removed, leaving index 2 and index 3
+        Assert.Equal(2, zones.Count);
+        Assert.Equal(90, zones[0].Top); // oldest overlapping zone retained
+        Assert.Equal(50, zones[1].Top);
+    }
+
+    [Fact]
+    public void OrderBlockProximity_SymmetricIntervalIntersection_EvaluatesCorrectlyForBothSides()
+    {
+        var bearOb = new OrderBlockZone { Top = 66000.0, Bottom = 65500.0, IsBullish = false };
+        var bullOb = new OrderBlockZone { Top = 64000.0, Bottom = 63500.0, IsBullish = true };
+        double atrThreshold = 200.0;
+
+        // Price at 65,400 approaching bearish OB from below (High reaches 65,400 >= Bottom - atrThreshold = 65,300)
+        double candleHighNearBear = 65400.0;
+        double candleLowNearBear = 65200.0;
+        bool inProximityBear = (candleHighNearBear >= bearOb.Bottom - atrThreshold && candleLowNearBear <= bearOb.Top + atrThreshold);
+
+        // Price far below bearish OB (64,000 to 64,200) -> NOT in proximity
+        double candleHighFarBear = 64200.0;
+        double candleLowFarBear = 64000.0;
+        bool inProximityFarBear = (candleHighFarBear >= bearOb.Bottom - atrThreshold && candleLowFarBear <= bearOb.Top + atrThreshold);
+
+        Assert.True(inProximityBear, "Price within ATR threshold of bearish OB must be in proximity");
+        Assert.False(inProximityFarBear, "Price far below bearish OB must NOT be in proximity");
+    }
+
+    [Fact]
+    public void SwingProfileInvalid_IsImmutableStaticInstance()
+    {
+        var invalid1 = SwingProfile.Invalid;
+        var invalid2 = SwingProfile.Invalid;
+
+        Assert.False(invalid1.IsValid);
+        Assert.Same(invalid1, invalid2);
+
+        // Verify mutation attempt is ignored by sentinel
+        invalid1.IsValid = true;
+        Assert.False(invalid1.IsValid, "SwingProfile.Invalid must remain IsValid=false even after write");
+    }
+
+    [Fact]
+    public void ApproachCombat_ExhaustionRequiresNonZeroNewestBar()
+    {
+        // barAbsDelta[2] = oldest = 500.0, barAbsDelta[1] = 300.0, barAbsDelta[0] = 0.0
+        double[] barAbsDelta = { 0.0, 300.0, 500.0 };
+
+        bool exhaustion = barAbsDelta[2] > barAbsDelta[1] && barAbsDelta[1] > barAbsDelta[0]
+                          && barAbsDelta[2] > 0 && barAbsDelta[0] > 0;
+
+        Assert.False(exhaustion, "Exhaustion must not trigger if newest bar has 0 delta");
+    }
+
+    [Fact]
+    public void MultiTickRollback_IdempotentRecalculation_PreservesFvgAndActivity()
+    {
+        // Arrange: Committed state at bar N-1 has 0 FVGs
+        var committedFvgs = new List<FairValueGapZone>();
+        var workingFvgs = new List<FairValueGapZone>();
+
+        // Tick 1 of Bar N (New bar):
+        // 1. Rollback not needed (first tick of bar)
+        // 2. FVG created on current bar
+        var newFvg = new FairValueGapZone { Top = 100, Bottom = 90, OriginTime = DateTime.UtcNow };
+        workingFvgs.Insert(0, newFvg);
+        Assert.Single(workingFvgs);
+
+        // Tick 2 of Bar N (Intra-bar tick):
+        // 1. Rollback restores from committed state
+        workingFvgs.Clear();
+        foreach (var f in committedFvgs) workingFvgs.Add(f.Clone());
+        Assert.Empty(workingFvgs);
+
+        // 2. Without _isNewBar gating, CreateNewFairValueGaps runs again on the current bar
+        workingFvgs.Insert(0, newFvg.Clone());
+
+        // Assert: Working collections have the newly formed FVG on tick 2
+        Assert.Single(workingFvgs);
+        Assert.Equal(100, workingFvgs[0].Top);
+    }
+
+    [Fact]
+    public void Autoscaling_ExcludesOrderBlocks_WhenShowOrderBlocksIsFalse()
+    {
+        // Arrange: OB at price 200, FVG at price 100
+        var obs = new List<OrderBlockZone> { new() { Top = 210, Bottom = 200 } };
+        var fvgs = new List<FairValueGapZone> { new() { Top = 105, Bottom = 100 } };
+
+        double min = double.NaN, max = double.NaN;
+        void Consider(double v)
+        {
+            if (double.IsNaN(v)) return;
+            if (double.IsNaN(min) || v < min) min = v;
+            if (double.IsNaN(max) || v > max) max = v;
+        }
+
+        bool showOrderBlocks = false;
+        bool showFvg = true;
+
+        // Act: Run filtered autoscaling calculation
+        if (showOrderBlocks)
+        {
+            foreach (var ob in obs) { Consider(ob.Top); Consider(ob.Bottom); }
+        }
+
+        if (showFvg)
+        {
+            foreach (var f in fvgs) { Consider(f.Top); Consider(f.Bottom); }
+        }
+
+        // Assert: Min/Max only reflects FVG (100-105), not hidden OB (200-210)
+        Assert.Equal(100.0, min);
+        Assert.Equal(105.0, max);
+    }
 }

@@ -30,10 +30,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     private DateTime _pivotLowTime;
     private int _pivotLowAbsIdx;
 
-    // --- bar-rollover detection (drives the once-per-bar gated logic: pivots, FVG creation) ---
-    private DateTime _lastProcessedBarTime = DateTime.MinValue;
-    private bool _isNewBar;
-
     // --- ATR(200) kept as a per-bar series so it can be looked up at arbitrary past offsets ---
     private readonly List<double> _atrSeries = new();
     private const int AtrPeriod = 200;
@@ -65,6 +61,7 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     private readonly List<StructureSegment> _committedBearSegments = new();
     private readonly List<PsarPivot> _committedPsarPivots = new();
     private int _committedAtrCount;
+    private double _committedLastAtr = double.NaN;
 
     private struct SmcState
     {
@@ -89,7 +86,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         public double SoftVwapWarningLevel;
         public DateTime SoftVwapWarningTime;
 
-        public DateTime LastProcessedBarTime;
         public double DrawnMin;
         public double DrawnMax;
 
@@ -119,7 +115,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         s.SoftVwapWarningLevel = _softVwapWarningLevel;
         s.SoftVwapWarningTime = _softVwapWarningTime;
 
-        s.LastProcessedBarTime = _lastProcessedBarTime;
         s.DrawnMin = _drawnMin;
         s.DrawnMax = _drawnMax;
 
@@ -149,7 +144,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _softVwapWarningLevel = s.SoftVwapWarningLevel;
         _softVwapWarningTime = s.SoftVwapWarningTime;
 
-        _lastProcessedBarTime = s.LastProcessedBarTime;
         _drawnMin = s.DrawnMin;
         _drawnMax = s.DrawnMax;
 
@@ -180,6 +174,7 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _committedPsarPivots.AddRange(_zzConfirmedPivots);
 
         _committedAtrCount = _atrSeries.Count;
+        _committedLastAtr = _atrSeries.Count > 0 ? _atrSeries[_atrSeries.Count - 1] : double.NaN;
     }
 
     private void RollbackCollections()
@@ -207,6 +202,9 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
 
         while (_atrSeries.Count > _committedAtrCount)
             _atrSeries.RemoveAt(_atrSeries.Count - 1);
+
+        if (_atrSeries.Count > 0 && _atrSeries.Count == _committedAtrCount)
+            _atrSeries[_atrSeries.Count - 1] = _committedLastAtr;
     }
 
     #endregion
@@ -220,10 +218,12 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     // Rebuild all profiles and retroactively enrich historical zones.
     public void VolumeAnalysisData_Loaded()
     {
+        _swingProfileCache.Clear();
         RebuildProfiles();
         RefreshZonesWithFootprintData();
-        CommitCollections();    // persist enriched bounds so the next rollback doesn't revert to candle-bounds clones
         RecomputeDrawnMinMax();
+        SaveState(ref _committedState);
+        CommitCollections();    // persist enriched bounds so the next rollback doesn't revert to candle-bounds clones
     }
 
     public SmartMoneyConceptsIndicator()
@@ -246,7 +246,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _pivotLowPrice = null;
         _softVwapWarningLevel = double.NaN;
         _softVwapWarningTime = DateTime.MinValue;
-        _lastProcessedBarTime = DateTime.MinValue;
         _atrSeries.Clear();
         _bullishObs.Clear();
         _bearishObs.Clear();
@@ -254,7 +253,6 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _bearishFvgs.Clear();
         _bullSegments.Clear();
         _bearSegments.Clear();
-        _swingProfiles.Clear();
         _developingProfile = null;
         _swingProfileCache.Clear();
 
@@ -269,6 +267,7 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _committedBearSegments.Clear();
         _committedPsarPivots.Clear();
         _committedAtrCount = 0;
+        _committedLastAtr = double.NaN;
 
         // Reset the embedded PSAR ZigZag swing-pivot engine.
         ResetPsarZigZag();
@@ -285,19 +284,16 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
             SaveState(ref _committedState);
             CommitCollections();
             _lastBarCount = this.Count;
-            _isNewBar = true;
         }
         else
         {
             LoadState(ref _committedState);
             RollbackCollections();
-            _isNewBar = false;
         }
 
         UpdateAtrSeries();
 
-        if (_isNewBar)
-            UpdatePivots();
+        UpdatePivots();
 
         // Run PSAR ZigZag pivot engine before market structure so its signals
         // are available to ProcessMarketStructure() on the same tick.
@@ -306,6 +302,8 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
             UpdatePsarZigZag();
             if (_zzNewPivotThisTick)
                 RebuildProfiles();
+            else
+                UpdateDevelopingProfile();
         }
 
         ProcessMarketStructure();
@@ -321,8 +319,7 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
 
         if (ShowFvg)
         {
-            if (_isNewBar)
-                CreateNewFairValueGaps();
+            CreateNewFairValueGaps();
             MitigateFvgList(_bullishFvgs, isBullishList: true);
             MitigateFvgList(_bearishFvgs, isBullishList: false);
             if (FvgHideOverlap)
@@ -344,20 +341,23 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
             if (double.IsNaN(max) || v > max) max = v;
         }
 
-        int obShown = Math.Max(0, OrderBlocksCount);
-        for (int i = 0; i < Math.Min(obShown, _bullishObs.Count); i++) 
-        { 
-            if (!_bullishObs[i].IsDeltaRefined)
-                RefineOrderBlockWithDelta(_bullishObs[i]);
-            Consider(_bullishObs[i].Top); 
-            Consider(_bullishObs[i].Bottom); 
-        }
-        for (int i = 0; i < Math.Min(obShown, _bearishObs.Count); i++) 
-        { 
-            if (!_bearishObs[i].IsDeltaRefined)
-                RefineOrderBlockWithDelta(_bearishObs[i]);
-            Consider(_bearishObs[i].Top); 
-            Consider(_bearishObs[i].Bottom); 
+        if (ShowOrderBlocks)
+        {
+            int obShown = Math.Max(0, OrderBlocksCount);
+            for (int i = 0; i < Math.Min(obShown, _bullishObs.Count); i++) 
+            { 
+                if (!_bullishObs[i].IsDeltaRefined)
+                    RefineOrderBlockWithDelta(_bullishObs[i]);
+                Consider(_bullishObs[i].Top); 
+                Consider(_bullishObs[i].Bottom); 
+            }
+            for (int i = 0; i < Math.Min(obShown, _bearishObs.Count); i++) 
+            { 
+                if (!_bearishObs[i].IsDeltaRefined)
+                    RefineOrderBlockWithDelta(_bearishObs[i]);
+                Consider(_bearishObs[i].Top); 
+                Consider(_bearishObs[i].Bottom); 
+            }
         }
 
         int fvgShown = Math.Max(0, FvgCount);
@@ -371,12 +371,80 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
         _drawnMax = max;
     }
 
+    // BUG 8 FIX: Filter zones to the visible bar window [fromOffset, toOffset] so scrolling far
+    // from the recent zones does not lock the Y-axis to OB/FVG bounds and squish visible candles.
     protected override bool OnTryGetMinMax(int fromOffset, int toOffset, out double min, out double max)
     {
-        if (!double.IsNaN(_drawnMin) && !double.IsNaN(_drawnMax) && (ShowOrderBlocks || ShowFvg))
+        if (!ShowOrderBlocks && !ShowFvg)
         {
-            min = _drawnMin;
-            max = _drawnMax;
+            min = double.NaN;
+            max = double.NaN;
+            return false;
+        }
+
+        if (this.Count == 0)
+        {
+            min = double.NaN;
+            max = double.NaN;
+            return false;
+        }
+
+        // Convert offset window to time range so we can compare zone times.
+        // fromOffset = right (newest visible bar), toOffset = left (oldest visible bar).
+        DateTime rightTime = this.Time(Math.Max(0, fromOffset));
+        DateTime leftTime  = this.Time(Math.Min(this.Count - 1, toOffset));
+
+        double localMin = double.NaN, localMax = double.NaN;
+
+        void Consider(double v)
+        {
+            if (double.IsNaN(v)) return;
+            if (double.IsNaN(localMin) || v < localMin) localMin = v;
+            if (double.IsNaN(localMax) || v > localMax) localMax = v;
+        }
+
+        if (ShowOrderBlocks)
+        {
+            int obShown = Math.Max(0, OrderBlocksCount);
+            for (int i = 0; i < Math.Min(obShown, _bullishObs.Count); i++)
+            {
+                var z = _bullishObs[i];
+                DateTime end = z.IsBreaker ? z.BreakerTime : rightTime;
+                if (z.OriginTime <= rightTime && end >= leftTime)
+                { Consider(z.Top); Consider(z.Bottom); }
+            }
+            for (int i = 0; i < Math.Min(obShown, _bearishObs.Count); i++)
+            {
+                var z = _bearishObs[i];
+                DateTime end = z.IsBreaker ? z.BreakerTime : rightTime;
+                if (z.OriginTime <= rightTime && end >= leftTime)
+                { Consider(z.Top); Consider(z.Bottom); }
+            }
+        }
+
+        if (ShowFvg)
+        {
+            int fvgShown = Math.Max(0, FvgCount);
+            for (int i = 0; i < Math.Min(fvgShown, _bullishFvgs.Count); i++)
+            {
+                var z = _bullishFvgs[i];
+                DateTime end = z.IsBreaker ? z.BreakerTime : (ExtendFvg ? DateTime.MaxValue : rightTime);
+                if (z.OriginTime <= rightTime && end >= leftTime)
+                { Consider(z.Top); Consider(z.Bottom); }
+            }
+            for (int i = 0; i < Math.Min(fvgShown, _bearishFvgs.Count); i++)
+            {
+                var z = _bearishFvgs[i];
+                DateTime end = z.IsBreaker ? z.BreakerTime : (ExtendFvg ? DateTime.MaxValue : rightTime);
+                if (z.OriginTime <= rightTime && end >= leftTime)
+                { Consider(z.Top); Consider(z.Bottom); }
+            }
+        }
+
+        if (!double.IsNaN(localMin) && !double.IsNaN(localMax))
+        {
+            min = localMin;
+            max = localMax;
             return true;
         }
 

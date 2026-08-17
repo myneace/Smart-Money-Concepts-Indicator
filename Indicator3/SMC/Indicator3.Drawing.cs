@@ -11,6 +11,10 @@ public partial class SmartMoneyConceptsIndicator
 {
     #region Drawing utilities
 
+    private static bool IsValidCoordinate(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
+    private static bool IsValidPoint(float x, float y) => IsValidCoordinate(x) && IsValidCoordinate(y);
+    private static bool IsValidLine(float x1, float y1, float x2, float y2) => IsValidPoint(x1, y1) && IsValidPoint(x2, y2);
+
     private static Color Opaque(Color c) => Color.FromArgb(255, c.R, c.G, c.B);
     private static Color WithAlpha(Color c, int alpha) => Color.FromArgb(Math.Clamp(alpha, 0, 255), c.R, c.G, c.B);
 
@@ -39,9 +43,10 @@ public partial class SmartMoneyConceptsIndicator
     private static void FillZone(Graphics gr, Func<DateTime, float> toX, Func<double, float> toY,
         DateTime x1, DateTime x2, double priceA, double priceB, Color color)
     {
-        if (color.A == 0) return;
+        if (color.A == 0 || double.IsNaN(priceA) || double.IsNaN(priceB)) return;
         float px1 = toX(x1), px2 = toX(x2);
         float py1 = toY(priceA), py2 = toY(priceB);
+        if (!IsValidCoordinate(px1) || !IsValidCoordinate(px2) || !IsValidCoordinate(py1) || !IsValidCoordinate(py2)) return;
 
         float left = Math.Min(px1, px2);
         float width = Math.Max(1f, Math.Abs(px2 - px1));
@@ -55,8 +60,10 @@ public partial class SmartMoneyConceptsIndicator
     private static void OutlineZone(Graphics gr, Func<DateTime, float> toX, Func<double, float> toY,
         DateTime x1, DateTime x2, double priceA, double priceB, Color color, float penWidth, DashStyle style = DashStyle.Solid)
     {
+        if (double.IsNaN(priceA) || double.IsNaN(priceB)) return;
         float px1 = toX(x1), px2 = toX(x2);
         float py1 = toY(priceA), py2 = toY(priceB);
+        if (!IsValidCoordinate(px1) || !IsValidCoordinate(px2) || !IsValidCoordinate(py1) || !IsValidCoordinate(py2)) return;
 
         float left = Math.Min(px1, px2);
         float width = Math.Max(1f, Math.Abs(px2 - px1));
@@ -96,6 +103,7 @@ public partial class SmartMoneyConceptsIndicator
             DateTime segmentEnd = ob.IsBreaker ? ob.BreakerTime : rightEdge;
             float boxX1 = toX(ob.OriginTime);
             float boxX2 = toX(segmentEnd);
+            if (!IsValidCoordinate(boxX1) || !IsValidCoordinate(boxX2)) continue;
             float labelX = boxX2 + 4;
 
             // Layer 1: Base Value Area fill (graded by Delta Ratio if enabled)
@@ -110,57 +118,70 @@ public partial class SmartMoneyConceptsIndicator
             if (ShowObPocLine && !double.IsNaN(ob.SwingPoc) && ob.SwingPoc >= ob.Bottom && ob.SwingPoc <= ob.Top)
             {
                 float yPoc = toY(ob.SwingPoc);
-                gr.DrawLine(pocPen, boxX1, yPoc, boxX2, yPoc);
+                if (IsValidCoordinate(yPoc))
+                    gr.DrawLine(pocPen, boxX1, yPoc, boxX2, yPoc);
             }
 
             // Layer 3: Dashed Swing VWAP midline
             if (ShowObMidLine && !double.IsNaN(ob.Avg))
             {
                 float yMid = toY(ob.Avg);
-                gr.DrawLine(midPen, boxX1, yMid, boxX2, yMid);
+                if (IsValidCoordinate(yMid))
+                    gr.DrawLine(midPen, boxX1, yMid, boxX2, yMid);
             }
 
             // Layer 4: Dotted LVN line
             if (ShowObLvnLine && !double.IsNaN(ob.SwingLvn) && ob.SwingLvn >= ob.Bottom && ob.SwingLvn <= ob.Top)
             {
                 float yLvn = toY(ob.SwingLvn);
-                gr.DrawLine(lvnPen, boxX1, yLvn, boxX2, yLvn);
+                if (IsValidCoordinate(yLvn))
+                    gr.DrawLine(lvnPen, boxX1, yLvn, boxX2, yLvn);
             }
 
             // Layer 5: Fortress sniper entry level
             if (ob.IsFortressOb && !double.IsNaN(ob.FortressLevel))
             {
                 float yFort = toY(ob.FortressLevel);
-                gr.DrawLine(fortressPen, boxX1, yFort, boxX2, yFort);
+                if (IsValidCoordinate(yFort))
+                    gr.DrawLine(fortressPen, boxX1, yFort, boxX2, yFort);
             }
 
             // Wyckoff Spring / Downthrust & Upthrust trap double border & label
-            if (ShowSpringUpthrust && (ob.IsSpringActive || ob.HasSpringTrap) && !ob.IsBreaker)
+            if (ShowSpringUpthrust && (ob.IsSpringActive || ob.HasSpringTrap))
             {
                 OutlineZone(gr, toX, toY, ob.OriginTime, segmentEnd, ob.Top, ob.Bottom, Opaque(baseColor), 1f);
                 float py1 = toY(ob.Top), py2 = toY(ob.Bottom);
-                float l = Math.Min(boxX1, boxX2) + 2;
-                float w = Math.Max(1f, Math.Abs(boxX2 - boxX1) - 4);
-                float t = Math.Min(py1, py2) + 2;
-                float h = Math.Max(1f, Math.Abs(py2 - py1) - 4);
-                using var springPen = new Pen(ob.IsBullish ? Color.LimeGreen : Color.OrangeRed, 1.5f);
-                gr.DrawRectangle(springPen, l, t, w, h);
-
-                string springTag = ob.IsBullish ? "🟢 Downthrust" : "🔴 Upthrust";
-                using var springBrush = new SolidBrush(ob.IsBullish ? Color.LimeGreen : Color.OrangeRed);
-
-                if (ob.SpringTriggerTime != DateTime.MinValue)
+                if (IsValidCoordinate(py1) && IsValidCoordinate(py2))
                 {
-                    float trigX = toX(ob.SpringTriggerTime);
-                    float trigY = !double.IsNaN(ob.SpringTriggerPrice)
-                        ? toY(ob.SpringTriggerPrice)
-                        : (ob.IsBullish ? Math.Max(py1, py2) : Math.Min(py1, py2));
+                    float l = Math.Min(boxX1, boxX2) + 2;
+                    float w = Math.Max(1f, Math.Abs(boxX2 - boxX1) - 4);
+                    float t = Math.Min(py1, py2) + 2;
+                    float h = Math.Max(1f, Math.Abs(py2 - py1) - 4);
+                    using var springPen = new Pen(ob.IsBullish ? Color.LimeGreen : Color.OrangeRed, 1.5f);
+                    gr.DrawRectangle(springPen, l, t, w, h);
 
-                    gr.DrawString(springTag, tagFont, springBrush, trigX - 10, ob.IsBullish ? trigY + 3 : trigY - 14);
-                }
-                else
-                {
-                    gr.DrawString(springTag, tagFont, springBrush, boxX1 + 4, ob.IsBullish ? Math.Max(py1, py2) + 2 : Math.Min(py1, py2) - 12);
+                    string springTag = ob.IsBullish ? "🟢 Downthrust (Delta Div)" : "🔴 Upthrust (Delta Div)";
+                    using var springBrush = new SolidBrush(ob.IsBullish ? Color.LimeGreen : Color.OrangeRed);
+
+                    float trigX = l + 4;
+                    float trigY = ob.IsBullish ? Math.Max(py1, py2) + 2 : Math.Min(py1, py2) - 12;
+
+                    if (ob.SpringTriggerTime != DateTime.MinValue)
+                    {
+                        float calculatedTrigX = toX(ob.SpringTriggerTime);
+                        if (IsValidCoordinate(calculatedTrigX))
+                            trigX = calculatedTrigX - 10;
+
+                        if (!double.IsNaN(ob.SpringTriggerPrice))
+                        {
+                            float calculatedTrigY = toY(ob.SpringTriggerPrice);
+                            if (IsValidCoordinate(calculatedTrigY))
+                                trigY = ob.IsBullish ? calculatedTrigY + 3 : calculatedTrigY - 14;
+                        }
+                    }
+
+                    if (IsValidPoint(trigX, trigY))
+                        gr.DrawString(springTag, tagFont, springBrush, trigX, trigY);
                 }
             }
 
@@ -182,79 +203,85 @@ public partial class SmartMoneyConceptsIndicator
             }
 
             // Badges: Absorption Wall / Breaker Risk / Approach Combat (§10.6, §10.12)
-            float boxTopY = Math.Min(toY(ob.Top), toY(ob.Bottom));
-            float boxHeight = Math.Abs(toY(ob.Bottom) - toY(ob.Top));
-            float boxBotY = Math.Max(toY(ob.Top), toY(ob.Bottom));
-            float boxLeft = Math.Min(boxX1, boxX2);
-            float boxWidth = Math.Max(1f, Math.Abs(boxX2 - boxX1));
-            float badgeX = boxLeft + 6;
-
-            if (ShowApproachBadges)
+            float pyTop = toY(ob.Top), pyBtm = toY(ob.Bottom);
+            if (IsValidCoordinate(pyTop) && IsValidCoordinate(pyBtm))
             {
-                if (ob.IsAbsorptionWallActive && !ob.IsBreaker)
+                float boxTopY = Math.Min(pyTop, pyBtm);
+                float boxHeight = Math.Abs(pyBtm - pyTop);
+                float boxBotY = Math.Max(pyTop, pyBtm);
+                float boxLeft = Math.Min(boxX1, boxX2);
+                float boxWidth = Math.Max(1f, Math.Abs(boxX2 - boxX1));
+                float badgeX = boxLeft + 6;
+
+                if (ShowApproachBadges)
                 {
-                    OutlineZone(gr, toX, toY, ob.OriginTime, segmentEnd, ob.Top, ob.Bottom, Color.FromArgb(240, 0, 230, 118), 2f);
-                    using var absBrush = new SolidBrush(Color.FromArgb(240, 0, 230, 118));
-                    gr.DrawString("🛡️ Absorption Wall", tagFont, absBrush, badgeX, boxTopY - 13);
-                }
-                else if (ob.IsBreakerRiskActive && !ob.IsBreaker)
-                {
-                    using var brkPen = new Pen(Color.FromArgb(220, 255, 171, 0), 1.5f) { DashStyle = DashStyle.Dash };
-                    gr.DrawRectangle(brkPen, boxLeft, boxTopY, boxWidth, boxHeight);
-                    using var brkBrush = new SolidBrush(Color.FromArgb(220, 255, 171, 0));
-                    gr.DrawString("⚠️ Breaker Risk", tagFont, brkBrush, badgeX, boxTopY - 13);
+                    if (ob.IsAbsorptionWallActive && !ob.IsBreaker)
+                    {
+                        OutlineZone(gr, toX, toY, ob.OriginTime, segmentEnd, ob.Top, ob.Bottom, Color.FromArgb(240, 0, 230, 118), 2f);
+                        using var absBrush = new SolidBrush(Color.FromArgb(240, 0, 230, 118));
+                        gr.DrawString("🛡️ Absorption Wall", tagFont, absBrush, badgeX, boxTopY - 13);
+                    }
+                    else if (ob.IsBreakerRiskActive && !ob.IsBreaker)
+                    {
+                        using var brkPen = new Pen(Color.FromArgb(220, 255, 171, 0), 1.5f) { DashStyle = DashStyle.Dash };
+                        gr.DrawRectangle(brkPen, boxLeft, boxTopY, boxWidth, boxHeight);
+                        using var brkBrush = new SolidBrush(Color.FromArgb(220, 255, 171, 0));
+                        gr.DrawString("⚠️ Breaker Risk", tagFont, brkBrush, badgeX, boxTopY - 13);
+                    }
+
+                    if (ob.IsApproachExhaustion && !ob.IsBreaker)
+                    {
+                        // Teal dashed outline: calm, fading momentum → OB expected to hold
+                        using var exhPen = new Pen(Color.FromArgb(200, 0, 200, 200), 1.5f) { DashStyle = DashStyle.Dash };
+                        gr.DrawRectangle(exhPen, boxLeft, boxTopY, boxWidth, boxHeight);
+                        using var exhBrush = new SolidBrush(Color.FromArgb(200, 0, 200, 200));
+                        gr.DrawString("📉 Exhaustion", tagFont, exhBrush, badgeX, boxBotY + 2);
+                    }
+                    else if (ob.IsApproachAttack && !ob.IsBreaker)
+                    {
+                        // Crimson solid outline: aggressive acceleration into zone → OB under pressure
+                        using var atkPen = new Pen(Color.FromArgb(230, 220, 38, 38), 2f);
+                        gr.DrawRectangle(atkPen, boxLeft, boxTopY, boxWidth, boxHeight);
+                        using var atkBrush = new SolidBrush(Color.FromArgb(230, 220, 38, 38));
+                        gr.DrawString("⚡ Attack", tagFont, atkBrush, badgeX, boxBotY + 2);
+                    }
                 }
 
-                if (ob.IsApproachExhaustion && !ob.IsBreaker)
+                // Metrics Label
+                if (ShowObMetrics)
                 {
-                    // Teal dashed outline: calm, fading momentum → OB expected to hold
-                    using var exhPen = new Pen(Color.FromArgb(200, 0, 200, 200), 1.5f) { DashStyle = DashStyle.Dash };
-                    gr.DrawRectangle(exhPen, boxLeft, boxTopY, boxWidth, boxHeight);
-                    using var exhBrush = new SolidBrush(Color.FromArgb(200, 0, 200, 200));
-                    gr.DrawString("📉 Exhaustion", tagFont, exhBrush, badgeX, boxBotY + 2);
-                }
-                else if (ob.IsApproachAttack && !ob.IsBreaker)
-                {
-                    // Crimson solid outline: aggressive acceleration into zone → OB under pressure
-                    using var atkPen = new Pen(Color.FromArgb(230, 220, 38, 38), 2f);
-                    gr.DrawRectangle(atkPen, boxLeft, boxTopY, boxWidth, boxHeight);
-                    using var atkBrush = new SolidBrush(Color.FromArgb(230, 220, 38, 38));
-                    gr.DrawString("⚡ Attack", tagFont, atkBrush, badgeX, boxBotY + 2);
-                }
-            }
+                    double boxHeightPx = Math.Abs(pyBtm - pyTop);
+                    float y = toY(ob.Avg);
+                    if (IsValidCoordinate(y) && IsValidCoordinate(labelX))
+                    {
+                        using var brush = new SolidBrush(Opaque(baseColor));
 
-            // Metrics Label
-            if (ShowObMetrics)
-            {
-                float py1 = toY(ob.Top), py2 = toY(ob.Bottom);
-                double boxHeightPx = Math.Abs(py2 - py1);
-                float y = toY(ob.Avg);
-                using var brush = new SolidBrush(Opaque(baseColor));
+                        string sessionPrefix = string.IsNullOrEmpty(ob.SessionOrigin) ? "" : $"[{ob.SessionOrigin}] ";
 
-                string sessionPrefix = string.IsNullOrEmpty(ob.SessionOrigin) ? "" : $"[{ob.SessionOrigin}] ";
-
-                if (ObMetricsMode == SmcObMetricsMode.Legacy || !ob.HasSwingProfile)
-                {
-                    double pct = totalVolume > 0 ? Math.Floor(ob.Volume / totalVolume * 100) : 0;
-                    string text = $"{sessionPrefix}{FormatVolume(ob.Volume)} ({pct:0}%)";
-                    gr.DrawString(text, metricFont, brush, labelX, y, metricFmt);
-                }
-                else if (boxHeightPx >= 12 && boxHeightPx < 26 || ObMetricsMode == SmcObMetricsMode.Compact)
-                {
-                    string compact = $"{sessionPrefix}Δ{ob.SwingDeltaRatio:+0%;-0%}  POC {FormatPrice(ob.SwingPoc)}";
-                    gr.DrawString(compact, metricFont, brush, labelX, y, metricFmt);
-                }
-                else if (boxHeightPx >= 26 && ObMetricsMode == SmcObMetricsMode.Full)
-                {
-                    string line1 = $"{sessionPrefix}POC {FormatPrice(ob.SwingPoc)}  VWAP {FormatPrice(ob.SwingVwap)}";
-                    string line2 = $"Δ {FormatVolume(ob.SwingNetDelta)} ({ob.SwingDeltaRatio:+0%;-0%})";
-                    gr.DrawString(line1, metricFont, brush, labelX, y - 7, metricFmt);
-                    gr.DrawString(line2, metricFont, brush, labelX, y + 7, metricFmt);
-                }
-                else
-                {
-                    string compact = $"{sessionPrefix}Δ{ob.SwingDeltaRatio:+0%;-0%}  POC {FormatPrice(ob.SwingPoc)}";
-                    gr.DrawString(compact, metricFont, brush, labelX, y, metricFmt);
+                        if (ObMetricsMode == SmcObMetricsMode.Legacy || !ob.HasSwingProfile)
+                        {
+                            double pct = totalVolume > 0 ? Math.Floor(ob.Volume / totalVolume * 100) : 0;
+                            string text = $"{sessionPrefix}{FormatVolume(ob.Volume)} ({pct:0}%)";
+                            gr.DrawString(text, metricFont, brush, labelX, y, metricFmt);
+                        }
+                        else if (boxHeightPx >= 12 && boxHeightPx < 26 || ObMetricsMode == SmcObMetricsMode.Compact)
+                        {
+                            string compact = $"{sessionPrefix}Δ{ob.SwingDeltaRatio:+0%;-0%;0%}  POC {FormatPrice(ob.SwingPoc)}";
+                            gr.DrawString(compact, metricFont, brush, labelX, y, metricFmt);
+                        }
+                        else if (boxHeightPx >= 26 && ObMetricsMode == SmcObMetricsMode.Full)
+                        {
+                            string line1 = $"{sessionPrefix}POC {FormatPrice(ob.SwingPoc)}  VWAP {FormatPrice(ob.SwingVwap)}";
+                            string line2 = $"Δ {FormatVolume(ob.SwingNetDelta)} ({ob.SwingDeltaRatio:+0%;-0%;0%})";
+                            gr.DrawString(line1, metricFont, brush, labelX, y - 7, metricFmt);
+                            gr.DrawString(line2, metricFont, brush, labelX, y + 7, metricFmt);
+                        }
+                        else
+                        {
+                            string compact = $"{sessionPrefix}Δ{ob.SwingDeltaRatio:+0%;-0%;0%}  POC {FormatPrice(ob.SwingPoc)}";
+                            gr.DrawString(compact, metricFont, brush, labelX, y, metricFmt);
+                        }
+                    }
                 }
             }
         }
@@ -285,13 +312,16 @@ public partial class SmartMoneyConceptsIndicator
                     float x1 = toX(fvg.OriginTime), x2 = toX(naturalEnd);
                     double midVal = (fvg.Top + fvg.Bottom) / 2.0;
                     float y = toY(midVal);
-                    gr.DrawLine(midPen, x1, y, x2, y);
-
-                    if (!double.IsNaN(fvg.SwingVwap))
+                    if (IsValidLine(x1, y, x2, y))
                     {
-                        string bias = fvg.IsPremium ? "Prem" : "Disc";
-                        using var tagBrush = new SolidBrush(WithAlpha(baseColor, 200));
-                        gr.DrawString(bias, tagFont, tagBrush, x1 + 4, y - 10);
+                        gr.DrawLine(midPen, x1, y, x2, y);
+
+                        if (!double.IsNaN(fvg.SwingVwap))
+                        {
+                            string bias = fvg.IsPremium ? "Prem" : "Disc";
+                            using var tagBrush = new SolidBrush(WithAlpha(baseColor, 200));
+                            gr.DrawString(bias, tagFont, tagBrush, x1 + 4, y - 10);
+                        }
                     }
                 }
 
@@ -303,7 +333,7 @@ public partial class SmartMoneyConceptsIndicator
                     float yTarget = toY(fvg.TargetHvnPrice);
                     float lineEnd = Math.Min(x2 + 30, (float)clipRect.Right - 90);
 
-                    if (lineEnd > x1)
+                    if (IsValidLine(x1, yTarget, lineEnd, yTarget) && lineEnd > x1)
                     {
                         gr.DrawLine(targetPen, x1, yTarget, lineEnd, yTarget);
                         using var hvnBrush = new SolidBrush(WithAlpha(baseColor, 220));
@@ -329,6 +359,8 @@ public partial class SmartMoneyConceptsIndicator
         foreach (var seg in segments)
         {
             float x1 = toX(seg.X1), x2 = toX(seg.X2), y = toY(seg.Y);
+            if (!IsValidLine(x1, y, x2, y))
+                continue;
 
             using (var pen = new Pen(seg.LineColor, 1) { DashStyle = seg.Style })
                 gr.DrawLine(pen, x1, y, x2, y);
@@ -344,9 +376,12 @@ public partial class SmartMoneyConceptsIndicator
             {
                 // Standard translucent bubble (for sweeps draw at x2, for structure breaks draw at x1)
                 float bx = seg.Text == "x" ? x2 : x1;
-                using var bubbleBrush = new SolidBrush(WithAlpha(seg.LineColor, 60));
-                const float r = 3f;
-                gr.FillEllipse(bubbleBrush, bx - r, y - r, r * 2, r * 2);
+                if (IsValidCoordinate(bx))
+                {
+                    using var bubbleBrush = new SolidBrush(WithAlpha(seg.LineColor, 60));
+                    const float r = 3f;
+                    gr.FillEllipse(bubbleBrush, bx - r, y - r, r * 2, r * 2);
+                }
             }
 
             string displayText = seg.Text;
@@ -362,15 +397,18 @@ public partial class SmartMoneyConceptsIndicator
             }
             else if (ShowSwingDeltaLabel && seg.HasSegmentProfile && seg.Text != "x")
             {
-                displayText = $"{seg.Text}  Δ{seg.SegmentDeltaRatio:+0%;-0%}";
+                displayText = $"{seg.Text}  Δ{seg.SegmentDeltaRatio:+0%;-0%;0%}";
             }
 
             if (!string.IsNullOrEmpty(displayText))
             {
                 float midX = (x1 + x2) / 2f;
                 float ty = labelAbove ? y - 14 : y + 4;
-                using var brush = new SolidBrush(textColor);
-                gr.DrawString(displayText, font, brush, midX, ty, fmt);
+                if (IsValidPoint(midX, ty))
+                {
+                    using var brush = new SolidBrush(textColor);
+                    gr.DrawString(displayText, font, brush, midX, ty, fmt);
+                }
             }
         }
     }
@@ -383,6 +421,9 @@ public partial class SmartMoneyConceptsIndicator
         float x1 = toX(_softVwapWarningTime);
         float x2 = toX(rightEdge);
         float y = toY(_softVwapWarningLevel);
+
+        if (!IsValidLine(x1, y, x2, y))
+            return;
 
         using var vwapPen = new Pen(Color.FromArgb(220, 255, 215, 0), 1f) { DashStyle = DashStyle.Dash };
         gr.DrawLine(vwapPen, x1, y, x2, y);
@@ -406,6 +447,9 @@ public partial class SmartMoneyConceptsIndicator
             var p = _zzConfirmedPivots[i];
             float px = toX(p.Time);
             float py = toY(p.Price);
+
+            if (!IsValidPoint(px, py))
+                continue;
 
             if (px < clipRect.Left - 10 || px > clipRect.Right + 10)
                 continue;
@@ -465,9 +509,10 @@ public partial class SmartMoneyConceptsIndicator
                 DrawPsarPivots(gr, toX, toY, args.Rectangle);
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // A paint-time exception must never take the whole chart down; fail silently.
+            // A paint-time exception must never take the whole chart down; log for debugging.
+            System.Diagnostics.Debug.WriteLine($"[SMC Paint Error] {ex}");
         }
     }
 

@@ -72,7 +72,7 @@ public partial class SmartMoneyConceptsIndicator
             isFortress = true;
             fortressLevel = candleLow + height / 3.0;
         }
-        else if (!isBullish && totalDelta < 0 && Math.Abs(topThirdDelta) >= Math.Abs(totalDelta) * (FortressDeltaThresholdPercent / 100.0))
+        else if (!isBullish && totalDelta < 0 && topThirdDelta <= 0 && Math.Abs(topThirdDelta) >= Math.Abs(totalDelta) * (FortressDeltaThresholdPercent / 100.0))
         {
             isFortress = true;
             fortressLevel = candleHigh - height / 3.0;
@@ -89,7 +89,11 @@ public partial class SmartMoneyConceptsIndicator
             Volume          = this.Volume(originOffset),
             CandleDirection = this.Close(originOffset) > this.Open(originOffset) ? 1 : -1,
 
-            IsDeltaRefined  = originOffset > 0 || hasProfile,
+            // BUG 7 FIX: only mark as refined eagerly for historical bars (offset > 0).
+            // For the live forming bar (offset == 0) keep IsDeltaRefined = false so
+            // RefineOrderBlockWithDelta can update it again on subsequent ticks as the
+            // developing profile becomes more accurate.
+            IsDeltaRefined  = originOffset > 0,
             OriginAbsIdx    = originAbsIdx,
             OriginalTop     = newTop,
             OriginalBottom  = newBottom,
@@ -139,17 +143,34 @@ public partial class SmartMoneyConceptsIndicator
         // For live developing swing order blocks
         if (ObUseSwingValueArea && ob.OriginTime >= _zzLastPivotTime && _developingProfile != null && _developingProfile.IsValid)
         {
-            ob.Top             = _developingProfile.ValueAreaHigh;
-            ob.Bottom          = _developingProfile.ValueAreaLow;
-            ob.Avg             = _developingProfile.Vwap;
-            ob.SwingPoc        = _developingProfile.Poc;
-            ob.SwingVwap       = _developingProfile.Vwap;
-            ob.SwingVah        = _developingProfile.ValueAreaHigh;
-            ob.SwingVal        = _developingProfile.ValueAreaLow;
-            ob.SwingLvn        = _developingProfile.LVN;
-            ob.SwingNetDelta   = _developingProfile.NetDelta;
-            ob.SwingDeltaRatio = _developingProfile.DeltaRatio;
-            ob.HasSwingProfile = true;
+            double top = _developingProfile.ValueAreaHigh;
+            double btm = _developingProfile.ValueAreaLow;
+            double avg = _developingProfile.Vwap;
+
+            top = Math.Min(top, _developingProfile.PriceMax);
+            btm = Math.Max(btm, _developingProfile.PriceMin);
+
+            if (top <= btm)
+            {
+                top = ob.OriginalTop;
+                btm = ob.OriginalBottom;
+                avg = (top + btm) / 2.0;
+            }
+
+            ob.Top              = top;
+            ob.Bottom           = btm;
+            ob.Avg              = avg;
+            ob.SwingPoc         = _developingProfile.Poc;
+            ob.SwingVwap        = _developingProfile.Vwap;
+            ob.SwingVah         = _developingProfile.ValueAreaHigh;
+            ob.SwingVal         = _developingProfile.ValueAreaLow;
+            ob.SwingPriceMin    = _developingProfile.PriceMin;
+            ob.SwingPriceMax    = _developingProfile.PriceMax;
+            ob.SwingTotalVolume = _developingProfile.TotalVolume;
+            ob.SwingLvn         = _developingProfile.LVN;
+            ob.SwingNetDelta    = _developingProfile.NetDelta;
+            ob.SwingDeltaRatio  = _developingProfile.DeltaRatio;
+            ob.HasSwingProfile  = true;
 
             if (offset > 0)
                 ob.IsDeltaRefined = true;
@@ -163,27 +184,42 @@ public partial class SmartMoneyConceptsIndicator
             var histProfile = GetOrBuildSwingProfile(startTime, ob.OriginTime);
             if (histProfile != null && histProfile.IsValid)
             {
-                ob.Top             = histProfile.ValueAreaHigh;
-                ob.Bottom          = histProfile.ValueAreaLow;
-                ob.Avg             = histProfile.Vwap;
-                ob.SwingPoc        = histProfile.Poc;
-                ob.SwingVwap       = histProfile.Vwap;
-                ob.SwingVah        = histProfile.ValueAreaHigh;
-                ob.SwingVal        = histProfile.ValueAreaLow;
-                ob.SwingLvn        = histProfile.LVN;
-                ob.SwingNetDelta   = histProfile.NetDelta;
-                ob.SwingDeltaRatio = histProfile.DeltaRatio;
-                ob.HasSwingProfile = true;
-                ob.IsDeltaRefined  = true;
+                double top = histProfile.ValueAreaHigh;
+                double btm = histProfile.ValueAreaLow;
+                double avg = histProfile.Vwap;
+
+                top = Math.Min(top, histProfile.PriceMax);
+                btm = Math.Max(btm, histProfile.PriceMin);
+
+                if (top <= btm)
+                {
+                    top = ob.OriginalTop;
+                    btm = ob.OriginalBottom;
+                    avg = (top + btm) / 2.0;
+                }
+
+                ob.Top              = top;
+                ob.Bottom           = btm;
+                ob.Avg              = avg;
+                ob.SwingPoc         = histProfile.Poc;
+                ob.SwingVwap        = histProfile.Vwap;
+                ob.SwingVah         = histProfile.ValueAreaHigh;
+                ob.SwingVal         = histProfile.ValueAreaLow;
+                ob.SwingPriceMin    = histProfile.PriceMin;
+                ob.SwingPriceMax    = histProfile.PriceMax;
+                ob.SwingTotalVolume = histProfile.TotalVolume;
+                ob.SwingLvn         = histProfile.LVN;
+                ob.SwingNetDelta    = histProfile.NetDelta;
+                ob.SwingDeltaRatio  = histProfile.DeltaRatio;
+                ob.HasSwingProfile  = true;
+                ob.IsDeltaRefined   = true;
                 return;
             }
         }
 
         // No profile available yet (footprint still loading) — zone keeps its OHLC
-        // bounds from creation. The old single-candle peak-delta centering has been
-        // removed per plan §13. Freeze refinement for confirmed bars so we don't
-        // re-enter this path on every tick.
-        if (offset > 0)
+        // bounds from creation. Freeze refinement only if we are NOT waiting on VolumeAnalysis
+        if (offset > 0 && !IsVolumeAnalysisCalculating())
             ob.IsDeltaRefined = true;
     }
 
@@ -200,7 +236,8 @@ public partial class SmartMoneyConceptsIndicator
             case SmcMitigationSource.Wick:
                 return testBreakingDown ? this.Low(0) < ob.Bottom : this.High(0) > ob.Top;
             case SmcMitigationSource.Average:
-                return testBreakingDown ? this.Low(0) < ob.Avg : this.High(0) > ob.Avg;
+                double mid = (ob.Top + ob.Bottom) / 2.0;
+                return testBreakingDown ? this.Low(0) < mid : this.High(0) > mid;
             default:
                 return testBreakingDown
                     ? Math.Min(this.Close(0), this.Open(0)) < ob.Bottom
@@ -269,11 +306,7 @@ public partial class SmartMoneyConceptsIndicator
             // ── Approach Velocity / Volatility Decay (§10.12) & Approach Combat (§10.6) ──
             if (!ob.IsBreaker && atrThreshold > 0)
             {
-                bool inProximity = ob.IsBullish
-                    // Demand side: price approaching from above — Low is falling toward the OB Top
-                    ? (this.Low(0) <= ob.Top + atrThreshold && this.High(0) >= ob.Bottom - atrThreshold)
-                    // Supply side: price approaching from below — High is rising toward the OB Bottom
-                    : (this.High(0) >= ob.Bottom - atrThreshold && this.High(0) <= ob.Top + atrThreshold);
+                bool inProximity = (this.High(0) >= ob.Bottom - atrThreshold && this.Low(0) <= ob.Top + atrThreshold);
 
                 if (inProximity && this.Count >= 4)
                 {
@@ -341,7 +374,9 @@ public partial class SmartMoneyConceptsIndicator
                         //   Interpretation: aggressive accumulation into the zone → OB under pressure.
 
                         bool exhaustion = barAbsDelta[2] > barAbsDelta[1] && barAbsDelta[1] > barAbsDelta[0]
-                                          && barAbsDelta[2] > 0;
+                                          // BUG 9 FIX: also require the newest bar > 0 so a near-zero
+                                          // newest bar (all conviction gone) can't trigger exhaustion.
+                                          && barAbsDelta[2] > 0 && barAbsDelta[0] > 0;
                         bool attack     = barAbsDelta[2] < barAbsDelta[1] && barAbsDelta[1] < barAbsDelta[0]
                                           && barAbsDelta[0] > 0;
 
@@ -399,68 +434,112 @@ public partial class SmartMoneyConceptsIndicator
         RemoveSelfOverlapsOb(_bullishObs, keepRecent);
         RemoveSelfOverlapsOb(_bearishObs, keepRecent);
 
+        // BUG 6 FIX: run both cross-overlap directions in one pass using a symmetric comparison,
+        // then remove victims from both lists. The old two-pass approach left bearish OBs alive
+        // after their overlapping bullish counterpart was deleted in the first pass.
         if (_bullishObs.Count > 0 && _bearishObs.Count > 0)
-            RemoveCrossOverlapsOb(_bullishObs, _bearishObs, keepRecent);
-        if (_bullishObs.Count > 0 && _bearishObs.Count > 0)
-            RemoveCrossOverlapsOb(_bearishObs, _bullishObs, keepRecent);
+        {
+            var bullToRemove = new System.Collections.Generic.HashSet<int>();
+            var bearToRemove = new System.Collections.Generic.HashSet<int>();
+
+            for (int i = 0; i < _bullishObs.Count; i++)
+            {
+                for (int j = 0; j < _bearishObs.Count; j++)
+                {
+                    if (!RangesOverlap(_bullishObs[i].Top, _bullishObs[i].Bottom, _bearishObs[j].Top, _bearishObs[j].Bottom))
+                        continue;
+
+                    bool removeVictim;
+                    if (_bullishObs[i].OriginTime != _bearishObs[j].OriginTime)
+                    {
+                        bool bullIsOlder = _bullishObs[i].OriginTime < _bearishObs[j].OriginTime;
+                        // keepRecent: remove the older one
+                        removeVictim = keepRecent ? bullIsOlder : !bullIsOlder;
+                    }
+                    else
+                    {
+                        // Same timestamp: prefer bullish (remove bearish)
+                        removeVictim = false;
+                    }
+
+                    if (removeVictim)
+                        bullToRemove.Add(i);
+                    else
+                        bearToRemove.Add(j);
+                }
+            }
+
+            // Remove in reverse-index order to preserve positions
+            var sortedBull = new System.Collections.Generic.List<int>(bullToRemove);
+            sortedBull.Sort((a, b) => b.CompareTo(a));
+            foreach (int idx in sortedBull)
+                if (idx < _bullishObs.Count) _bullishObs.RemoveAt(idx);
+
+            var sortedBear = new System.Collections.Generic.List<int>(bearToRemove);
+            sortedBear.Sort((a, b) => b.CompareTo(a));
+            foreach (int idx in sortedBear)
+                if (idx < _bearishObs.Count) _bearishObs.RemoveAt(idx);
+        }
     }
 
     private void RemoveSelfOverlapsOb(List<OrderBlockZone> list, bool keepRecent)
     {
         if (list.Count <= 1) return;
-        // Bug fix: was hardcoded to always compare against list[0] (newest),
-        // so old overlapping blocks were never removed. Full O(n²) sweep now.
-        for (int i = list.Count - 1; i >= 1; i--)
+        var toRemove = new HashSet<int>();
+
+        if (keepRecent)
         {
-            if (i >= list.Count) continue;
-            for (int j = i - 1; j >= 0; j--)
+            // Index 0 is newest. If index i (newer) overlaps with index j (older, j > i), remove j.
+            for (int i = 0; i < list.Count; i++)
             {
-                if (j >= list.Count || i >= list.Count) break;
-                if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                if (toRemove.Contains(i)) continue;
+                for (int j = i + 1; j < list.Count; j++)
                 {
-                    // keepRecent: index 0 is newest, so remove the older one (higher index)
-                    int v = keepRecent ? i : j;
-                    list.RemoveAt(v);
-                    break; // restart outer iteration after removal
+                    if (toRemove.Contains(j)) continue;
+                    if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                        toRemove.Add(j);
                 }
+            }
+        }
+        else
+        {
+            // Keep older (higher index). If index i (newer) overlaps with index j (older, j > i), remove i.
+            for (int j = list.Count - 1; j >= 0; j--)
+            {
+                if (toRemove.Contains(j)) continue;
+                for (int i = j - 1; i >= 0; i--)
+                {
+                    if (toRemove.Contains(i)) continue;
+                    if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                        toRemove.Add(i);
+                }
+            }
+        }
+
+        if (toRemove.Count > 0)
+        {
+            var sortedIndices = new List<int>(toRemove);
+            sortedIndices.Sort((a, b) => b.CompareTo(a));
+            foreach (int idx in sortedIndices)
+            {
+                if (idx < list.Count)
+                    list.RemoveAt(idx);
             }
         }
     }
 
-    private void RemoveCrossOverlapsOb(List<OrderBlockZone> victim, List<OrderBlockZone> other, bool keepRecent)
-    {
-        // Bug fix: was hardcoded to only check against other[0] (newest of the other type),
-        // so old cross-type overlapping blocks were never pruned. Full cross-sweep now.
-        for (int i = victim.Count - 1; i >= 0; i--)
-        {
-            if (i >= victim.Count || other.Count == 0) continue;
-            var stuff = victim[i];
-            for (int j = other.Count - 1; j >= 0; j--)
-            {
-                if (j >= other.Count) break;
-                if (RangesOverlap(stuff.Top, stuff.Bottom, other[j].Top, other[j].Bottom))
-                {
-                    // keepRecent removes the victim entry (older side loses)
-                    if (keepRecent)
-                        victim.RemoveAt(i);
-                    else
-                        other.RemoveAt(j);
-                    break;
-                }
-            }
-        }
-    }
-
-    // Equivalent of the Pine `umt()` method — a deterministic 2:1-paced split of each block's
-    // shading between its "primary" (bull-labelled) and "secondary" (bear-labelled) edge as bars
-    // pass. This is a fixed pacing pattern in the source (not a reaction to actual subsequent
-    // price action) — see the accompanying notes.
+    // BUG 2 FIX: Only advance activity tick counters on a confirmed new bar.
+    // On intra-bar ticks, RollbackCollections restores the committed clone so
+    // the counter would reset then immediately increment again, stalling progress.
     private void UpdateOrderBlockActivity(List<OrderBlockZone> list)
     {
         if (this.Count < 3) return;
 
         TimeSpan barSpan = this.Time(0) - this.Time(1);
-        bool regularSpacing = barSpan == (this.Time(1) - this.Time(2));
+        // BUG 9 FIX: strict equality against the previous bar's duration fails on every
+        // non-time-based chart (volume, tick, range, Renko) and after overnight session gaps.
+        // Any positive barSpan is sufficient to project edge times from the OB origin.
+        bool regularSpacing = barSpan > TimeSpan.Zero;
 
         foreach (var ob in list)
         {
@@ -470,7 +549,8 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     case 1: ob.PrimaryTicks++; ob.MoveState = 2; break;
                     case 2: ob.PrimaryTicks++; ob.MoveState = 3; break;
-                    default: ob.SecondaryTicks++; ob.MoveState = 1; break;
+                    case 3: ob.SecondaryTicks++; ob.MoveState = 1; break;
+                    default: ob.MoveState = 1; break;
                 }
             }
             else
@@ -479,7 +559,8 @@ public partial class SmartMoneyConceptsIndicator
                 {
                     case 1: ob.SecondaryTicks++; ob.MoveState = 2; break;
                     case 2: ob.SecondaryTicks++; ob.MoveState = 3; break;
-                    default: ob.PrimaryTicks++; ob.MoveState = 1; break;
+                    case 3: ob.PrimaryTicks++; ob.MoveState = 1; break;
+                    default: ob.MoveState = 1; break;
                 }
             }
 

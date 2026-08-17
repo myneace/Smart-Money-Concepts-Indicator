@@ -34,6 +34,9 @@ public partial class SmartMoneyConceptsIndicator
         while (_atrSeries.Count < this.Count)
             _atrSeries.Add(double.NaN);
 
+        if (_atrSeries.Count > 0 && double.IsNaN(_atrSeries[0]))
+            _atrSeries[0] = TrueRangeAt(this.Count - 1);
+
         int i = this.Count - 1;
         double tr = TrueRangeAt(0);
         double prevAtr = i > 0 ? _atrSeries[i - 1] : double.NaN;
@@ -114,10 +117,10 @@ public partial class SmartMoneyConceptsIndicator
         if (useOb)
         {
             int adjOffset = idx + 1;
-            if (adjOffset <= currentIdx)
+            if (adjOffset <= currentIdx && adjOffset <= diff)
             {
                 double adjacent = useMax ? this.High(adjOffset) : this.Low(adjOffset);
-                if ((useMax && adjacent > extreme) || (!useMax && adjacent < extreme))
+                if ((useMax && adjacent >= extreme) || (!useMax && adjacent <= extreme))
                     idx = adjOffset;
             }
         }
@@ -214,7 +217,7 @@ public partial class SmartMoneyConceptsIndicator
     }
 
     // Helper to find the index of a bar in HistoricalData using its unique timestamp.
-    // This is robust against scrolling and dynamically prepended chart history.
+    // This is robust against scrolling, sub-bar timestamp offsets, and dynamically prepended chart history.
     private int FindBarIndexByTime(DateTime time)
     {
         if (this.HistoricalData == null)
@@ -223,6 +226,7 @@ public partial class SmartMoneyConceptsIndicator
         int count = this.HistoricalData.Count;
         int low = 0;
         int high = count - 1;
+        int floorIdx = -1;
 
         while (low <= high)
         {
@@ -246,12 +250,17 @@ public partial class SmartMoneyConceptsIndicator
                 return mid;
 
             if (midTimeLeft < time)
+            {
+                floorIdx = mid;
                 low = mid + 1;
+            }
             else
+            {
                 high = mid - 1;
+            }
         }
 
-        return -1;
+        return floorIdx >= 0 ? floorIdx : (count > 0 ? 0 : -1);
     }
 
     private int CountBarsBetween(DateTime t1, DateTime t2)
@@ -296,13 +305,6 @@ public partial class SmartMoneyConceptsIndicator
     #endregion
 
     #region Bar timing / pivot bookkeeping / candle coloring
-
-    private void DetectNewBar()
-    {
-        DateTime t0 = this.Time(0);
-        _isNewBar = t0 != _lastProcessedBarTime;
-        _lastProcessedBarTime = t0;
-    }
 
     // Once-per-new-bar equivalent of the ph/pl unshift + invalidation logic. Only index 0 of the
     // Pine pivot arrays is ever read anywhere in the source, so a single "most recent valid

@@ -231,19 +231,26 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     [InputParameter("FVG - Hide Overlap", 205)]
     public bool FvgHideOverlap = true;
 
-    [InputParameter("FVG - Show Mid-Line", 206)]
+    [InputParameter("FVG - Overlap Preference", 206, variants: new object[]
+    {
+        "Keep Recent", SmcOverlapPreference.KeepRecent,
+        "Keep Old", SmcOverlapPreference.KeepOld
+    })]
+    public SmcOverlapPreference FvgOverlapPreference = SmcOverlapPreference.KeepRecent;
+
+    [InputParameter("FVG - Show Mid-Line", 207)]
     public bool ShowFvgMidLine = true;
 
-    [InputParameter("FVG - Extend Unmitigated Gaps", 207)]
+    [InputParameter("FVG - Extend Unmitigated Gaps", 208)]
     public bool ExtendFvg = false;
 
-    [InputParameter("FVG - Bullish Color", 208)]
+    [InputParameter("FVG - Bullish Color", 209)]
     public Color BullishFvgColor = Color.FromArgb(51, 0, 245, 245);
 
-    [InputParameter("FVG - Bearish Color", 209)]
+    [InputParameter("FVG - Bearish Color", 210)]
     public Color BearishFvgColor = Color.FromArgb(51, 245, 0, 245);
 
-    [InputParameter("FVG - Vacuum Volume Ratio Limit %", 210, 1, 20, 1, 0)]
+    [InputParameter("FVG - Vacuum Volume Ratio Limit %", 211, 1, 20, 1, 0)]
     public int FvgVacuumVolumeThresholdPercent = 5;
 
     #endregion
@@ -257,7 +264,7 @@ public partial class SmartMoneyConceptsIndicator : Indicator, IVolumeAnalysisInd
     public string SessionAsianHours = "00:00-08:00";
 
     [InputParameter("Session - London Hours (UTC)", 302)]
-    public string SessionLondonHours = "08:00-16:00";
+    public string SessionLondonHours = "08:00-13:30";
 
     [InputParameter("Session - NY AM Hours (UTC)", 303)]
     public string SessionNyAmHours = "13:30-16:00";

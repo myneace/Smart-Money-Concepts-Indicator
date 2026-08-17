@@ -349,7 +349,7 @@ public class RealQuantowerDataTests
 
             fvg.GapVolumeRatio = totalVol > 0 ? (gapVol / totalVol) : 0;
             fvg.TargetHvnPrice = poc;
-            fvg.IsVacuumFvg = fvg.GapVolumeRatio < 0.05; // Less than 5% volume traded in gap
+            fvg.IsVolumeVacuum = fvg.GapVolumeRatio < 0.05; // Less than 5% volume traded in gap
 
             _output.WriteLine($"  FVG [{fvg.Bottom:N1}, {fvg.Top:N1}] -> GapVolRatio: {fvg.GapVolumeRatio:P2}, TargetHVN(POC): {fvg.TargetHvnPrice:N1}, Vacuum: {fvg.IsVacuumFvg}");
         }

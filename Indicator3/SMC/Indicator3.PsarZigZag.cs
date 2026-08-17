@@ -54,7 +54,6 @@ public partial class SmartMoneyConceptsIndicator
     private double _zzMaxMin;
     private double _zzAcceleration;
     private bool   _zzIsFirstTrendBar;
-    private int    _zzPrevDirs;         // +1 or -1, tracks direction flip
 
     // ── ZigZag pivot tracking ─────────────────────────────────────────────────
     private readonly List<PsarPivot> _zzConfirmedPivots = new();
@@ -93,7 +92,6 @@ public partial class SmartMoneyConceptsIndicator
         public double MaxMin;
         public double Acceleration;
         public bool   IsFirstTrendBar;
-        public int    PrevDirs;
         // ZigZag
         public bool     ZzInitialized;
         public bool     ZzDirUp;
@@ -196,15 +194,11 @@ public partial class SmartMoneyConceptsIndicator
                 : Math.Max(_zzSarResult, this.High(1));
         }
 
-        int dirs = _zzSarResult < this.Close(0) ? 1 : -1;
-
         // ── 2. ZigZag pivot tracker ────────────────────────────────────────────
         // trendUp == true  means SAR is below price (isBelow = true): bullish leg.
         // On a bullish leg the ZigZag tracks highs; a flip to bearish confirms a HIGH.
         // On a bearish leg the ZigZag tracks lows; a flip to bullish confirms a LOW.
         UpdateZzInternal(_zzIsBelow);
-
-        _zzPrevDirs = dirs;
     }
 
     // Mirrors Indicator1's UpdateZigZag but also sets _zzLastConfirmedHigh/Low
@@ -252,9 +246,9 @@ public partial class SmartMoneyConceptsIndicator
 
             if (_zzHasPivot)
             {
-                // Add the previous pivot first (start of the ending leg).
-                _zzConfirmedPivots.Add(new PsarPivot(_zzLastPivotTime, _zzLastPivotVal, !endedLegIsHigh));
-                // Then the extreme that just got confirmed.
+                if (_zzConfirmedPivots.Count == 0)
+                    _zzConfirmedPivots.Add(new PsarPivot(_zzLastPivotTime, _zzLastPivotVal, !endedLegIsHigh));
+
                 _zzConfirmedPivots.Add(new PsarPivot(_zzExtremeTime, _zzExtremeVal, endedLegIsHigh));
                 if (_zzConfirmedPivots.Count > 400)
                     _zzConfirmedPivots.RemoveRange(0, _zzConfirmedPivots.Count - 400);
@@ -291,16 +285,16 @@ public partial class SmartMoneyConceptsIndicator
 
     private int FindAbsIdxByTime(DateTime time)
     {
-        // Walk backward from the current bar — the pivot was recently confirmed so
-        // it is almost always within the last few dozen bars.  Linear scan bounded
-        // by MaxStructureLines * 2 is fast enough for this use-case.
-        int limit = Math.Min(this.Count, MaxStructureLines * 2 + 50);
-        for (int off = 0; off < limit; off++)
+        int idx = FindBarIndexByTime(time);
+        if (idx >= 0)
+            return idx;
+
+        for (int off = 0; off < this.Count; off++)
         {
             if (this.Time(off) == time)
                 return (this.Count - 1) - off;
         }
-        // Fallback: current bar index.
+
         return this.Count - 1;
     }
 
@@ -314,7 +308,6 @@ public partial class SmartMoneyConceptsIndicator
         s.MaxMin           = _zzMaxMin;
         s.Acceleration     = _zzAcceleration;
         s.IsFirstTrendBar  = _zzIsFirstTrendBar;
-        s.PrevDirs         = _zzPrevDirs;
 
         s.ZzInitialized    = _zzZzInitialized;
         s.ZzDirUp          = _zzDirUp;
@@ -343,7 +336,6 @@ public partial class SmartMoneyConceptsIndicator
         _zzMaxMin          = s.MaxMin;
         _zzAcceleration    = s.Acceleration;
         _zzIsFirstTrendBar = s.IsFirstTrendBar;
-        _zzPrevDirs        = s.PrevDirs;
 
         _zzZzInitialized   = s.ZzInitialized;
         _zzDirUp           = s.ZzDirUp;
@@ -376,7 +368,6 @@ public partial class SmartMoneyConceptsIndicator
         _zzMaxMin          = 0;
         _zzAcceleration    = ZzSarStart;
         _zzIsFirstTrendBar = false;
-        _zzPrevDirs        = 0;
 
         _zzZzInitialized   = false;
         _zzDirUp           = false;

@@ -121,9 +121,18 @@ internal class SwingProfile
     // ── Chronological Anchored VWAP data series ──────────────────────────────
     public List<VwapPoint> VwapPoints = new List<VwapPoint>();
 
-    public bool IsValid = false;
+    public virtual bool IsValid { get; set; } = false;
 
-    public static SwingProfile Invalid => new SwingProfile { IsValid = false };
+    private sealed class InvalidSwingProfile : SwingProfile
+    {
+        public override bool IsValid
+        {
+            get => false;
+            set { /* immutable sentinel */ }
+        }
+    }
+
+    public static readonly SwingProfile Invalid = new InvalidSwingProfile();
 }
 
 #endregion
@@ -212,7 +221,25 @@ internal sealed class FairValueGapZone
     public bool   IsPremium;        // Gap midpoint > SwingVwap (for bullish) or < SwingVwap (for bearish)
 
     // ── Advanced Horizon & LVN fields ─────────────────────────────────────────
-    public bool   IsVacuumFvg;      // True if gap is located in an LVN (speed-of-passage & low resting volume)
+
+    /// <summary>
+    /// True when the FVG price range overlaps a topologically-identified Low Volume Node (LVN) zone.
+    /// This indicates genuine institutional liquidity absence in this price region.
+    /// </summary>
+    public bool IsLvnVacuum;
+
+    /// <summary>
+    /// True when the fraction of swing volume that traded inside the gap is below
+    /// <c>FvgVacuumVolumeThresholdPercent</c>. Captures geometrically large, low-participation gaps.
+    /// </summary>
+    public bool IsVolumeVacuum;
+
+    /// <summary>
+    /// Backward-compatible aggregate: true if either <see cref="IsLvnVacuum"/> or
+    /// <see cref="IsVolumeVacuum"/> is true. Used by all downstream Drawing and rendering code.
+    /// </summary>
+    public bool IsVacuumFvg => IsLvnVacuum || IsVolumeVacuum;
+
     public double TargetHvnPrice = double.NaN; // Next nearest major High Volume Node (HVN / SwingPoc)
     public double GapLvnMidpoint = double.NaN; // Midpoint of the topological LVN overlapping this FVG
 }

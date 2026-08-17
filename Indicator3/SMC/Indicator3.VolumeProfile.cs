@@ -1,16 +1,18 @@
 namespace SmartMoneyConcepts;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using TradingPlatform.BusinessLayer;
 
 public partial class SmartMoneyConceptsIndicator
 {
     // ── Volume Profile storage & cache ────────────────────────────────────────
-    private List<SwingProfile> _swingProfiles = new();
     private SwingProfile? _developingProfile;
-    private readonly Dictionary<string, SwingProfile> _swingProfileCache = new();
+    private readonly ConcurrentDictionary<string, SwingProfile> _swingProfileCache = new();
 
     // ── Volume Profile computation ────────────────────────────────────────────
     // Profiles are rebuilt whenever:
@@ -34,8 +36,6 @@ public partial class SmartMoneyConceptsIndicator
         if (this.HistoricalData == null || IsVolumeAnalysisCalculating())
             return;
 
-        var newProfiles = new List<SwingProfile>();
-
         // _zzConfirmedPivots is a flat list of confirmed turning points
         for (int i = 0; i + 1 < _zzConfirmedPivots.Count; i++)
         {
@@ -45,13 +45,24 @@ public partial class SmartMoneyConceptsIndicator
             var profile = ComputeProfile(p1, p2);
             if (profile != null && profile.IsValid)
             {
-                newProfiles.Add(profile);
                 string key = GetProfileCacheKey(p1.Time, p2.Time);
                 _swingProfileCache[key] = profile;
             }
         }
 
-        _swingProfiles = newProfiles;
+        _developingProfile = ComputeDevelopingProfile();
+    }
+
+    /// <summary>
+    /// Dynamically updates the volume profile of the currently active developing swing leg.
+    /// Called per-tick during ongoing swings to ensure live OB bounds and VWAP warnings
+    /// reflect real-time volume flow.
+    /// </summary>
+    internal void UpdateDevelopingProfile()
+    {
+        if (this.HistoricalData == null || IsVolumeAnalysisCalculating() || !_zzHasPivot)
+            return;
+
         _developingProfile = ComputeDevelopingProfile();
     }
 
@@ -102,7 +113,10 @@ public partial class SmartMoneyConceptsIndicator
                         }
                     }
 
-                    int offset = (this.Count - 1) - ob.OriginAbsIdx;
+                    // BUG 1 FIX: resolve the bar offset from the stored origin timestamp rather than
+                    // the stale OriginAbsIdx, which becomes incorrect after historical data is prepended.
+                    int originAbsIdxLive = FindBarIndexByTime(ob.OriginTime);
+                    int offset = originAbsIdxLive >= 0 ? (this.Count - 1) - originAbsIdxLive : -1;
                     if (offset >= 0 && offset < this.Count)
                     {
                         var (b3, t3, tot) = GetMicroDeltaProfile(offset, this.Low(offset), this.High(offset));
@@ -112,7 +126,7 @@ public partial class SmartMoneyConceptsIndicator
                             ob.IsFortressOb = true;
                             ob.FortressLevel = this.Low(offset) + h / 3.0;
                         }
-                        else if (!ob.IsBullish && tot < 0 && Math.Abs(t3) >= Math.Abs(tot) * (FortressDeltaThresholdPercent / 100.0))
+                        else if (!ob.IsBullish && tot < 0 && t3 <= 0 && Math.Abs(t3) >= Math.Abs(tot) * (FortressDeltaThresholdPercent / 100.0))
                         {
                             ob.IsFortressOb = true;
                             ob.FortressLevel = this.High(offset) - h / 3.0;
@@ -133,10 +147,13 @@ public partial class SmartMoneyConceptsIndicator
             foreach (var fvg in list)
             {
                 DateTime startTime = fvg.SwingStartTime != DateTime.MinValue ? fvg.SwingStartTime : fvg.OriginTime;
-                if (startTime >= fvg.OriginTime)
+                if (startTime == fvg.OriginTime)
                     continue;
 
-                var profile = GetOrBuildSwingProfile(startTime, fvg.OriginTime);
+                DateTime t1 = startTime < fvg.OriginTime ? startTime : fvg.OriginTime;
+                DateTime t2 = startTime < fvg.OriginTime ? fvg.OriginTime : startTime;
+
+                var profile = GetOrBuildSwingProfile(t1, t2);
                 if (profile != null && profile.IsValid)
                 {
                     double gapMid = (fvg.Top + fvg.Bottom) / 2.0;
@@ -151,14 +168,13 @@ public partial class SmartMoneyConceptsIndicator
                     }
                     fvg.GapVolumeRatio = profile.TotalVolume > 0 ? (gapVol / profile.TotalVolume) : 0;
 
-                    if (!double.IsNaN(profile.LVN))
+                    if (!double.IsNaN(profile.LVN) && fvg.Bottom <= profile.LvnZoneHigh && fvg.Top >= profile.LvnZoneLow)
                     {
                         fvg.GapLvnMidpoint = profile.LVN;
-                        if (fvg.Bottom <= profile.LvnZoneHigh && fvg.Top >= profile.LvnZoneLow)
-                            fvg.IsVacuumFvg = true;
+                        fvg.IsLvnVacuum = true;
                     }
                     if (fvg.GapVolumeRatio <= (FvgVacuumVolumeThresholdPercent / 100.0))
-                        fvg.IsVacuumFvg = true;
+                        fvg.IsVolumeVacuum = true;
 
                     fvg.TargetHvnPrice = profile.Poc;
                 }
@@ -189,17 +205,18 @@ public partial class SmartMoneyConceptsIndicator
                 }
             }
 
-            // Evaluate CVD Divergences across confirmed historical structure legs
+            // Evaluate CVD Divergences across confirmed historical structure legs (solid BOS breaks only)
             for (int i = 0; i < segments.Count; i++)
             {
                 var curr = segments[i];
-                if (!curr.HasSegmentProfile || curr.BarCount <= 0 || curr.Text == "x")
+                if (curr.Style != DashStyle.Solid || curr.Text != "BOS" || !curr.HasSegmentProfile || curr.BarCount <= 0)
                     continue;
 
                 StructureSegment? prev = null;
                 for (int j = i + 1; j < segments.Count; j++)
                 {
-                    if (segments[j].HasSegmentProfile && segments[j].BarCount > 0 && segments[j].Text != "x")
+                    if (segments[j].Style == DashStyle.Solid && segments[j].Text == "BOS" &&
+                        segments[j].HasSegmentProfile && segments[j].BarCount > 0)
                     {
                         prev = segments[j];
                         break;
@@ -216,13 +233,21 @@ public partial class SmartMoneyConceptsIndicator
                         // Higher high in price with lower normalized buying aggression = Bearish CVD Div
                         if (currNormDelta < prevNormDelta)
                             curr.CvdDivergenceLabel = $"{curr.Text} (Bearish CVD Div)";
+                        else
+                            curr.CvdDivergenceLabel = "";
                     }
                     else
                     {
                         // Lower low in price with higher (less negative) normalized aggression = Bullish CVD Div
                         if (currNormDelta > prevNormDelta)
                             curr.CvdDivergenceLabel = $"{curr.Text} (Bullish CVD Div)";
+                        else
+                            curr.CvdDivergenceLabel = "";
                     }
+                }
+                else
+                {
+                    curr.CvdDivergenceLabel = "";
                 }
             }
         }
@@ -240,13 +265,17 @@ public partial class SmartMoneyConceptsIndicator
         if (!_zzHasPivot || this.HistoricalData == null || this.HistoricalData.Count == 0 || IsVolumeAnalysisCalculating())
             return null;
 
+        DateTime latestTime = this.Count > 0
+            ? this.Time(0)
+            : this.HistoricalData[this.HistoricalData.Count - 1, SeekOriginHistory.Begin].TimeLeft;
+
         var startPivot = new Pivot(_zzLastPivotTime, _zzLastPivotVal);
-        var endPivot   = new Pivot(this.HistoricalData[0].TimeLeft, _zzExtremeVal);
+        var endPivot   = new Pivot(latestTime, _zzExtremeVal);
 
         var profile = ComputeProfile(startPivot, endPivot);
         if (profile != null)
         {
-            profile.TimeEnd = _zzExtremeTime;
+            profile.TimeEnd = latestTime;
         }
 
         return profile;
@@ -280,9 +309,17 @@ public partial class SmartMoneyConceptsIndicator
             DateTime end   = tStart < tEnd ? tEnd : tStart;
 
             int count = this.HistoricalData.Count;
-            for (int idx = count - 1; idx >= 0; idx--)
+            int idx1 = FindBarIndexByTime(start);
+            int idx2 = FindBarIndexByTime(end);
+
+            int minIdx = idx1 >= 0 ? idx1 : 0;
+            int maxIdx = idx2 >= 0 ? idx2 : count - 1;
+            if (minIdx > maxIdx) { int tmp = minIdx; minIdx = maxIdx; maxIdx = tmp; }
+
+            for (int idx = minIdx; idx <= maxIdx; idx++)
             {
-                var bar = this.HistoricalData[idx];
+                IHistoryItem bar;
+                try { bar = this.HistoricalData[idx, SeekOriginHistory.Begin]; } catch { continue; }
                 if (bar.TimeLeft >= start && bar.TimeLeft <= end)
                 {
                     double low = bar is HistoryItemBar b ? b.Low : bar[PriceType.Low];
@@ -319,12 +356,18 @@ public partial class SmartMoneyConceptsIndicator
         var deltaLevels = new SortedDictionary<double, double>();
         var barList = new List<IHistoryItem>();
 
-        // Walk HistoricalData (index 0 = newest bar).
-        // Iterate in chronological order (from count-1 down to 0).
+        // Walk HistoricalData in chronological order (bounded by binary search).
         int count = this.HistoricalData.Count;
-        for (int idx = count - 1; idx >= 0; idx--)
+        int idx1 = FindBarIndexByTime(tStart);
+        int idx2 = FindBarIndexByTime(tEnd);
+        int minIdx = idx1 >= 0 ? idx1 : 0;
+        int maxIdx = idx2 >= 0 ? idx2 : count - 1;
+        if (minIdx > maxIdx) { int tmp = minIdx; minIdx = maxIdx; maxIdx = tmp; }
+
+        for (int idx = minIdx; idx <= maxIdx; idx++)
         {
-            var bar = this.HistoricalData[idx];
+            IHistoryItem bar;
+            try { bar = this.HistoricalData[idx, SeekOriginHistory.Begin]; } catch { continue; }
             DateTime barTime = bar.TimeLeft;
 
             if (barTime < tStart || barTime > tEnd)
@@ -642,11 +685,11 @@ public partial class SmartMoneyConceptsIndicator
 
             double zoneThreshold = v + 0.3 * prominence;
             int start = i;
-            while (start > 0 && smoothed[start - 1].SmoothedVol <= zoneThreshold && smoothed[start - 1].SmoothedVol >= v)
+            while (start > 0 && smoothed[start - 1].SmoothedVol <= zoneThreshold)
                 start--;
 
             int end = i;
-            while (end < n - 1 && smoothed[end + 1].SmoothedVol <= zoneThreshold && smoothed[end + 1].SmoothedVol >= v)
+            while (end < n - 1 && smoothed[end + 1].SmoothedVol <= zoneThreshold)
                 end++;
 
             valleys.Add((i, prominence, start, end));
@@ -714,17 +757,10 @@ public partial class SmartMoneyConceptsIndicator
         IHistoryItem? bar = null;
         if (this.HistoricalData != null)
         {
-            try
+            int idx = FindBarIndexByTime(this.Time(originOffset));
+            if (idx >= 0)
             {
-                bar = this.HistoricalData[originOffset, SeekOriginHistory.End];
-            }
-            catch
-            {
-                int idx = FindBarIndexByTime(this.Time(originOffset));
-                if (idx >= 0)
-                {
-                    try { bar = this.HistoricalData[idx, SeekOriginHistory.Begin]; } catch { }
-                }
+                try { bar = this.HistoricalData[idx, SeekOriginHistory.Begin]; } catch { }
             }
         }
 
@@ -789,7 +825,9 @@ public partial class SmartMoneyConceptsIndicator
             return false;
         try
         {
-            var bar = this.HistoricalData[originOffset, SeekOriginHistory.End];
+            int idx = FindBarIndexByTime(this.Time(originOffset));
+            if (idx < 0) return false;
+            var bar = this.HistoricalData[idx, SeekOriginHistory.Begin];
             var priceLevels = bar?.VolumeAnalysisData?.PriceLevels;
             return priceLevels != null && priceLevels.Count > 0;
         }
@@ -827,7 +865,27 @@ public partial class SmartMoneyConceptsIndicator
         return "";
     }
 
-    private static bool IsTimeInWindow(TimeSpan t, string windowStr)
+    private static readonly string[] SessionTimeFormats = { @"hh\:mm", @"h\:mm", @"hh\:mm\:ss", @"h\:mm\:ss" };
+
+    internal static bool TryParseSessionTime(string s, out TimeSpan time)
+    {
+        s = s.Trim();
+        if (s == "24:00" || s == "24:00:00")
+        {
+            time = TimeSpan.FromHours(24);
+            return true;
+        }
+
+        if (TimeSpan.TryParseExact(s, SessionTimeFormats, CultureInfo.InvariantCulture, out time))
+            return true;
+
+        if (TimeSpan.TryParse(s, CultureInfo.InvariantCulture, out time))
+            return true;
+
+        return false;
+    }
+
+    internal static bool IsTimeInWindow(TimeSpan t, string windowStr)
     {
         if (string.IsNullOrWhiteSpace(windowStr))
             return false;
@@ -836,8 +894,8 @@ public partial class SmartMoneyConceptsIndicator
         if (parts.Length != 2)
             return false;
 
-        if (TimeSpan.TryParseExact(parts[0].Trim(), @"hh\:mm", CultureInfo.InvariantCulture, out var start) &&
-            TimeSpan.TryParseExact(parts[1].Trim(), @"hh\:mm", CultureInfo.InvariantCulture, out var end))
+        if (TryParseSessionTime(parts[0], out var start) &&
+            TryParseSessionTime(parts[1], out var end))
         {
             if (start <= end)
                 return t >= start && t <= end;

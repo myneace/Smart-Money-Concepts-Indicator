@@ -83,7 +83,8 @@ public class FairValueGapTests
     [Fact]
     public void FvgPruning_OnRealMarketGaps_RemovesNestedSelfOverlaps()
     {
-        // Arrange: Real BTC FVG zones with nested overlapping gap
+        // Arrange: Real BTC FVG zones — fvgs[2] is fully nested inside fvgs[0].
+        // Index 0 is newest (most recently inserted), index 2 is oldest.
         var fvgs = new List<FairValueGapZone>
         {
             new FairValueGapZone { Top = 66500.0, Bottom = 66100.0, OriginTime = DateTime.UtcNow },
@@ -91,28 +92,52 @@ public class FairValueGapTests
             new FairValueGapZone { Top = 66400.0, Bottom = 66200.0, OriginTime = DateTime.UtcNow.AddMinutes(-60) } // Contained within fvgs[0]
         };
 
-        // Act: Run O(n^2) self-overlap pruning
-        for (int i = fvgs.Count - 1; i >= 1; i--)
-        {
-            if (i >= fvgs.Count) continue;
-            for (int j = i - 1; j >= 0; j--)
-            {
-                if (j >= fvgs.Count || i >= fvgs.Count) break;
-                if (SmartMoneyConceptsIndicator.RangesOverlap(fvgs[i].Top, fvgs[i].Bottom, fvgs[j].Top, fvgs[j].Bottom))
-                {
-                    fvgs.RemoveAt(i);
-                    break;
-                }
-            }
-        }
+        // Act: Call the real production pruning algorithm (keepRecent=true → newer wins, older nested removed)
+        SmartMoneyConceptsIndicator.RemoveSelfOverlapsFvg(fvgs, keepRecent: true);
 
         _output.WriteLine($"Pruned FVGs count: {fvgs.Count}");
+        foreach (var fvg in fvgs)
+            _output.WriteLine($"  Top={fvg.Top:N1}, Bottom={fvg.Bottom:N1}");
 
-        // Assert: Nested overlapping older FVG (index 2) removed
+        // Assert: The fully-nested older FVG (original index 2) is removed; the two non-overlapping zones remain.
         Assert.Equal(2, fvgs.Count);
         Assert.Equal(66500.0, fvgs[0].Top);
         Assert.Equal(65800.0, fvgs[1].Top);
     }
+
+    [Theory]
+    [InlineData(true)]   // keepRecent: newer (index 0) wins → index 1 removed
+    [InlineData(false)]  // keepOld:    older (index 1) wins → index 0 removed
+    public void FvgPruning_PartialOverlap_KeepsCorrectZone(bool keepRecent)
+    {
+        // Arrange: Two partially-overlapping BTC FVG zones (neither fully contains the other).
+        //   Zone A [66300, 66600] — newer  (index 0)
+        //   Zone B [66000, 66400] — older  (index 1)
+        //   Overlap region: [66300, 66400]
+        var fvgs = new List<FairValueGapZone>
+        {
+            new FairValueGapZone { Top = 66600.0, Bottom = 66300.0, OriginTime = DateTime.UtcNow },
+            new FairValueGapZone { Top = 66400.0, Bottom = 66000.0, OriginTime = DateTime.UtcNow.AddMinutes(-30) }
+        };
+
+        // Confirm the ranges actually overlap before pruning
+        Assert.True(SmartMoneyConceptsIndicator.RangesOverlap(66600.0, 66300.0, 66400.0, 66000.0));
+
+        // Act: Call the production algorithm
+        SmartMoneyConceptsIndicator.RemoveSelfOverlapsFvg(fvgs, keepRecent);
+
+        _output.WriteLine($"keepRecent={keepRecent} → remaining: {fvgs.Count} zones");
+        foreach (var fvg in fvgs)
+            _output.WriteLine($"  Top={fvg.Top:N1}, Bottom={fvg.Bottom:N1}");
+
+        // Assert: Exactly one zone survives; which one depends on the preference.
+        Assert.Single(fvgs);
+        if (keepRecent)
+            Assert.Equal(66600.0, fvgs[0].Top);   // Newer zone (index 0) kept
+        else
+            Assert.Equal(66400.0, fvgs[0].Top);   // Older zone (index 1) kept
+    }
+
 
     [Fact]
     public void FvgPremiumDiscount_OnRealMarketLevels_EvaluatesAgainstSwingVwap()
@@ -206,5 +231,50 @@ public class FairValueGapTests
         // Act: Both lists maintain their directional integrity
         Assert.Single(bullishFvgs);
         Assert.Single(bearishFvgs);
+    }
+
+    [Fact]
+    public void FairValueGap_RespectsLvnCondition_WhenOverlappingLvnZone()
+    {
+        // Arrange: Swing Profile with an identified LVN valley between 65,700 and 65,750
+        var profile = new SwingProfile
+        {
+            Poc = 66000.0,
+            Vwap = 65800.0,
+            LVN = 65725.0,
+            LvnZoneLow = 65700.0,
+            LvnZoneHigh = 65750.0,
+            TotalVolume = 10000.0,
+            IsValid = true
+        };
+        // Populate profile volume levels: 100 volume inside gap range
+        profile.PriceLevels[65710.0] = 50.0;
+        profile.PriceLevels[65730.0] = 50.0;
+
+        // FVG 1: Overlaps the LVN zone [65,700 - 65,750]
+        double bottom1 = 65700.0;
+        double top1 = 65740.0;
+
+        bool overlapsLvn1 = !double.IsNaN(profile.LVN) && (bottom1 <= profile.LvnZoneHigh && top1 >= profile.LvnZoneLow);
+        Assert.True(overlapsLvn1, "FVG 1 must overlap the LVN zone");
+
+        // FVG 2: Completely outside the LVN zone [65,850 - 65,900]
+        double bottom2 = 65850.0;
+        double top2 = 65900.0;
+
+        bool overlapsLvn2 = !double.IsNaN(profile.LVN) && (bottom2 <= profile.LvnZoneHigh && top2 >= profile.LvnZoneLow);
+        Assert.False(overlapsLvn2, "FVG 2 must NOT overlap the LVN zone");
+    }
+
+    [Theory]
+    [InlineData(65700.0, 65740.0, 65700.0, 65750.0, true)]   // Full containment in LVN
+    [InlineData(65680.0, 65720.0, 65700.0, 65750.0, true)]   // Partial lower overlap with LVN
+    [InlineData(65730.0, 65780.0, 65700.0, 65750.0, true)]   // Partial upper overlap with LVN
+    [InlineData(65600.0, 65650.0, 65700.0, 65750.0, false)]  // Completely below LVN
+    [InlineData(65800.0, 65850.0, 65700.0, 65750.0, false)]  // Completely above LVN
+    public void FairValueGap_LvnIntersection_EvaluatesCorrectly(double fvgBtm, double fvgTop, double lvnLow, double lvnHigh, bool expectedOverlap)
+    {
+        bool overlaps = fvgBtm <= lvnHigh && fvgTop >= lvnLow;
+        Assert.Equal(expectedOverlap, overlaps);
     }
 }

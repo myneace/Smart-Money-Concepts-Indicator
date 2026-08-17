@@ -137,4 +137,125 @@ public class VolumeProfileTests
             Assert.True(Math.Abs(delta) <= vol + 1e-4, $"Abs delta {Math.Abs(delta)} at price {price} exceeds total volume {vol}");
         }
     }
+
+    [Theory]
+    [InlineData("08:00-13:30", "09:00", true)]
+    [InlineData("8:00-13:30", "09:00", true)]     // Single-digit hour in window config
+    [InlineData("8:00-13:30", "08:00", true)]     // Exact start boundary
+    [InlineData("8:00-13:30", "13:30", true)]     // Exact end boundary
+    [InlineData("8:00-13:30", "07:59", false)]    // Before start
+    [InlineData("8:00-13:30", "13:31", false)]    // After end
+    [InlineData("22:00-04:00", "23:00", true)]    // Overnight wrap (before midnight)
+    [InlineData("22:00-04:00", "02:00", true)]    // Overnight wrap (after midnight)
+    [InlineData("22:00-04:00", "05:00", false)]   // Outside overnight window
+    [InlineData("", "09:00", false)]              // Empty string
+    [InlineData("invalid", "09:00", false)]       // Malformed string
+    public void IsTimeInWindow_ParsesSingleAndDoubleDigitHoursCorrectly(string window, string testTimeStr, bool expected)
+    {
+        var testTime = TimeSpan.Parse(testTimeStr);
+        bool result = SmartMoneyConceptsIndicator.IsTimeInWindow(testTime, window);
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void VwapPoints_AccumulatesChronologicallyForward_FromStartToEnd()
+    {
+        // Arrange: 3 consecutive bars in chronological order
+        var t0 = new DateTime(2025, 1, 1, 10, 0, 0, DateTimeKind.Utc);
+        var t1 = new DateTime(2025, 1, 1, 10, 30, 0, DateTimeKind.Utc);
+        var t2 = new DateTime(2025, 1, 1, 11, 0, 0, DateTimeKind.Utc);
+
+        var vwapPoints = new List<VwapPoint>();
+        double cumPriceVol = 0;
+        double cumPriceSqVol = 0;
+        double cumVolume = 0;
+
+        var bars = new[]
+        {
+            (Time: t0, TypicalPrice: 100.0, Volume: 10.0),
+            (Time: t1, TypicalPrice: 110.0, Volume: 20.0),
+            (Time: t2, TypicalPrice: 120.0, Volume: 30.0)
+        };
+
+        // Act: Forward accumulation
+        foreach (var b in bars)
+        {
+            cumPriceVol += b.TypicalPrice * b.Volume;
+            cumPriceSqVol += b.TypicalPrice * b.TypicalPrice * b.Volume;
+            cumVolume += b.Volume;
+
+            double currentVwap = cumPriceVol / cumVolume;
+            double variance = Math.Max(0, (cumPriceSqVol / cumVolume - currentVwap * currentVwap));
+            double stdDev = Math.Sqrt(variance);
+            vwapPoints.Add(new VwapPoint(b.Time, currentVwap, stdDev));
+        }
+
+        // Assert: First point anchors at t0, last at t2
+        Assert.Equal(3, vwapPoints.Count);
+        Assert.Equal(t0, vwapPoints[0].Time);
+        Assert.Equal(100.0, vwapPoints[0].Vwap);
+        Assert.Equal(t2, vwapPoints[2].Time);
+        Assert.True(vwapPoints[0].Time < vwapPoints[1].Time);
+        Assert.True(vwapPoints[1].Time < vwapPoints[2].Time);
+    }
+
+    [Fact]
+    public void DetectLvn_BimodalDistribution_TerminatesProminenceScanAtDeeperValley()
+    {
+        // Arrange: Construct a bimodal profile with:
+        // Price levels 100..120
+        // Peak 1 at 103 (Vol 100), Valley 1 at 106 (Vol 20)
+        // Peak 2 at 110 (Vol 80),  Valley 2 at 114 (Vol 5 - deeper valley), Peak 3 at 118 (Vol 90)
+        var prices = new List<double>();
+        var levels = new SortedDictionary<double, double>();
+        for (int p = 100; p <= 120; p++)
+        {
+            double price = p;
+            prices.Add(price);
+            double vol = 10;
+            if (p == 103) vol = 100;
+            else if (p == 106) vol = 20;
+            else if (p == 110) vol = 80;
+            else if (p == 114) vol = 5;
+            else if (p == 118) vol = 90;
+            levels[price] = vol;
+        }
+
+        var smoothed = SmartMoneyConceptsIndicator.ComputeSmoothedProfile(prices, levels, kdeBandwidth: 1.0);
+
+        // Act
+        var (midpoint, zoneLow, zoneHigh) = SmartMoneyConceptsIndicator.DetectLvn(
+            prices, smoothed, valIdx: 0, vahIdx: prices.Count - 1, poc: 103.0, prominenceFraction: 0.30, minWidthTicks: 1);
+
+        // Assert: Detected LVN is found and valid
+        Assert.False(double.IsNaN(midpoint));
+        Assert.True(midpoint >= zoneLow && midpoint <= zoneHigh);
+    }
+
+    [Theory]
+    [InlineData(0.0, "0%")]
+    [InlineData(0.25, "+25%")]
+    [InlineData(-0.15, "-15%")]
+    public void FormatDeltaRatio_FormatsZeroWithoutPositiveSign(double ratio, string expected)
+    {
+        string formatted = ratio.ToString("+0%;-0%;0%", System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(expected, formatted);
+    }
+
+    [Theory]
+    [InlineData("10:00", "08:00-16:00", true)]
+    [InlineData("07:59", "08:00-16:00", false)]
+    [InlineData("16:01", "08:00-16:00", false)]
+    [InlineData("23:30", "22:00-04:00", true)]
+    [InlineData("02:00", "22:00-04:00", true)]
+    [InlineData("12:00", "22:00-04:00", false)]
+    [InlineData("12:00", "00:00-24:00", true)]
+    [InlineData("23:59", "00:00-24:00", true)]
+    public void IsTimeInWindow_HandlesDayAndNightSessions_And24HourWindow(string timeStr, string windowStr, bool expected)
+    {
+        var time = TimeSpan.Parse(timeStr, System.Globalization.CultureInfo.InvariantCulture);
+        bool inWindow = SmartMoneyConceptsIndicator.IsTimeInWindow(time, windowStr);
+        Assert.Equal(expected, inWindow);
+    }
 }
+

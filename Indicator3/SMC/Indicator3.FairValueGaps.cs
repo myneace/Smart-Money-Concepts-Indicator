@@ -42,7 +42,8 @@ public partial class SmartMoneyConceptsIndicator
         double gapRatio = 0;
         double vwap = double.NaN;
         bool isPrem = false;
-        bool isVacuum = false;
+        bool isLvnVacuum = false;    // Gap overlaps a topological LVN zone
+        bool isVolumeVacuum = false; // Gap contains an unusually small fraction of swing volume
         double targetHvn = double.NaN;
         double lvnMid = double.NaN;
 
@@ -60,17 +61,16 @@ public partial class SmartMoneyConceptsIndicator
 
             gapRatio = profile.TotalVolume > 0 ? (gapVol / profile.TotalVolume) : 0;
 
-            if (!double.IsNaN(profile.LVN))
+            // LVN overlap: gap sits inside a topologically-identified low-volume node zone.
+            if (!double.IsNaN(profile.LVN) && bottom <= profile.LvnZoneHigh && top >= profile.LvnZoneLow)
             {
                 lvnMid = profile.LVN;
-                if (bottom <= profile.LvnZoneHigh && top >= profile.LvnZoneLow)
-                {
-                    isVacuum = true;
-                }
+                isLvnVacuum = true;
             }
 
+            // Volume vacuum: independently, the gap captured very little of the swing's volume.
             if (gapRatio <= (FvgVacuumVolumeThresholdPercent / 100.0))
-                isVacuum = true;
+                isVolumeVacuum = true;
 
             targetHvn = profile.Poc;
         }
@@ -84,7 +84,8 @@ public partial class SmartMoneyConceptsIndicator
             GapVolumeRatio = gapRatio,
             SwingVwap      = vwap,
             IsPremium      = isPrem,
-            IsVacuumFvg    = isVacuum,
+            IsLvnVacuum    = isLvnVacuum,
+            IsVolumeVacuum = isVolumeVacuum,
             TargetHvnPrice = targetHvn,
             GapLvnMidpoint = lvnMid
         };
@@ -125,7 +126,7 @@ public partial class SmartMoneyConceptsIndicator
             }
             else
             {
-                if (FvgMitigationTriggered(fvg, testBreakingDown: !isBullishList) && FvgDisplayMode == SmcFvgDisplayMode.Breakers)
+                if (FvgMitigationTriggered(fvg, testBreakingDown: !isBullishList))
                     list.RemoveAt(i);
             }
         }
@@ -143,25 +144,53 @@ public partial class SmartMoneyConceptsIndicator
 
     private void HideOverlappingFvgs()
     {
-        RemoveSelfOverlapsFvg(_bullishFvgs);
-        RemoveSelfOverlapsFvg(_bearishFvgs);
+        bool keepRecent = FvgOverlapPreference == SmcOverlapPreference.KeepRecent;
+        RemoveSelfOverlapsFvg(_bullishFvgs, keepRecent);
+        RemoveSelfOverlapsFvg(_bearishFvgs, keepRecent);
     }
 
-    private void RemoveSelfOverlapsFvg(List<FairValueGapZone> list)
+    internal static void RemoveSelfOverlapsFvg(List<FairValueGapZone> list, bool keepRecent)
     {
         if (list.Count <= 1) return;
-        for (int i = list.Count - 1; i >= 1; i--)
+        var toRemove = new HashSet<int>();
+
+        if (keepRecent)
         {
-            if (i >= list.Count) continue;
-            for (int j = i - 1; j >= 0; j--)
+            // Index 0 is newest. If index i (newer) overlaps with index j (older, j > i), remove j.
+            for (int i = 0; i < list.Count; i++)
             {
-                if (j >= list.Count || i >= list.Count) break;
-                if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                if (toRemove.Contains(i)) continue;
+                for (int j = i + 1; j < list.Count; j++)
                 {
-                    // If both are unmitigated or overlapping, prune the older one (index i)
-                    list.RemoveAt(i);
-                    break;
+                    if (toRemove.Contains(j)) continue;
+                    if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                        toRemove.Add(j);
                 }
+            }
+        }
+        else
+        {
+            // Keep older (higher index). If index i (newer) overlaps with index j (older, j > i), remove i.
+            for (int j = list.Count - 1; j >= 0; j--)
+            {
+                if (toRemove.Contains(j)) continue;
+                for (int i = j - 1; i >= 0; i--)
+                {
+                    if (toRemove.Contains(i)) continue;
+                    if (RangesOverlap(list[i].Top, list[i].Bottom, list[j].Top, list[j].Bottom))
+                        toRemove.Add(i);
+                }
+            }
+        }
+
+        if (toRemove.Count > 0)
+        {
+            var sortedIndices = new List<int>(toRemove);
+            sortedIndices.Sort((a, b) => b.CompareTo(a));
+            foreach (int idx in sortedIndices)
+            {
+                if (idx < list.Count)
+                    list.RemoveAt(idx);
             }
         }
     }
