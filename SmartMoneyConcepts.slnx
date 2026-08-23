@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="SmartMoneyConcepts/SmartMoneyConcepts.csproj" />
+  <Project Path="SmartMoneyConcepts.Tests/SmartMoneyConcepts.Tests.csproj" />
+</Solution>

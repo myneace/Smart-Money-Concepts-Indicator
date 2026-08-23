@@ -26,7 +26,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Indicator3\Indicator3.csproj" />
+    <ProjectReference Include="..\SmartMoneyConcepts\SmartMoneyConcepts.csproj" />
   </ItemGroup>
 
   <ItemGroup>
