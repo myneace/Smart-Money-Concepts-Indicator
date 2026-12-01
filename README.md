@@ -12,6 +12,7 @@ A high-performance [Quantower](https://www.quantower.com/) chart indicator that 
 ## Table of Contents
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Configuration](#configuration)
@@ -36,6 +37,13 @@ A high-performance [Quantower](https://www.quantower.com/) chart indicator that 
 | **Fair Value Gaps (FVG)** | Bullish/bearish FVGs with ATR threshold filter, breaker mode, overlap hiding, unmitigated extension, and vacuum volume filter |
 | **Session Filtering** | Optional UTC session windows for Asian, London, NY AM, and NY PM |
 | **Multi-Tick Rollback** | Deterministic `CommitCollections` / `RollbackCollections` state management across live intra-bar ticks |
+
+---
+
+## Screenshots
+
+### Chart View & Smart Money Concepts
+![Quantower Chart](assets/screenshot.png)
 
 ---
 
@@ -195,8 +203,8 @@ SmartMoneyConcepts.Drawing.cs   [OnPaintChart() — GDI+ chart rendering]
 
 ```powershell
 # Clone
-git clone https://github.com/myneace/web-caprine.git
-cd web-caprine
+git clone https://github.com/myneace/Smart-Money-Concepts-Indicator.git
+cd Smart-Money-Concepts-Indicator
 
 # Build Release (output goes directly to Quantower indicators folder)
 dotnet build SmartMoneyConcepts\SmartMoneyConcepts.csproj --configuration Release

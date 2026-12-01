@@ -26,5 +26,5 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this
 ### Fixed
 - Viewport-filtered `OnTryGetMinMax(fromOffset, toOffset, ...)` so off-screen OB/FVG zones do not squish visible candles on the price axis.
 
-[Unreleased]: https://github.com/myneace/web-caprine/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/myneace/web-caprine/releases/tag/v1.0.0
+[Unreleased]: https://github.com/myneace/Smart-Money-Concepts-Indicator/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/myneace/Smart-Money-Concepts-Indicator/releases/tag/v1.0.0

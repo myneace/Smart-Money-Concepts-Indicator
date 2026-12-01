@@ -55,8 +55,8 @@ Open a **Feature Request** issue and describe:
 ### Clone & Build
 
 ```powershell
-git clone https://github.com/myneace/web-caprine.git
-cd web-caprine
+git clone https://github.com/myneace/Smart-Money-Concepts-Indicator.git
+cd Smart-Money-Concepts-Indicator
 dotnet build SmartMoneyConcepts\SmartMoneyConcepts.csproj --configuration Debug
 ```
 
