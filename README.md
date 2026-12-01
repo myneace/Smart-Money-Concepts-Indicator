@@ -9,10 +9,13 @@ A high-performance [Quantower](https://www.quantower.com/) chart indicator that 
 
 ---
 
+![Quantower Chart](assets/screenshot.png)
+
+---
+
 ## Table of Contents
 
 - [Features](#features)
-- [Screenshots](#screenshots)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Configuration](#configuration)
@@ -37,13 +40,6 @@ A high-performance [Quantower](https://www.quantower.com/) chart indicator that 
 | **Fair Value Gaps (FVG)** | Bullish/bearish FVGs with ATR threshold filter, breaker mode, overlap hiding, unmitigated extension, and vacuum volume filter |
 | **Session Filtering** | Optional UTC session windows for Asian, London, NY AM, and NY PM |
 | **Multi-Tick Rollback** | Deterministic `CommitCollections` / `RollbackCollections` state management across live intra-bar ticks |
-
----
-
-## Screenshots
-
-### Chart View & Smart Money Concepts
-![Quantower Chart](assets/screenshot.png)
 
 ---
 
