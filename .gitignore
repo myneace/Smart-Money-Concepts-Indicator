@@ -44,3 +44,15 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+# Waylog / editor history
+.waylog/
+
+# NuGet package cache
+*.nupkg
+packages/
+nuget.config
+
+# Publish output
+publish/
+out/
